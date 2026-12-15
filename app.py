@@ -177,6 +177,9 @@ p, li { font-size: 18px; line-height: 1.55; }
 .card { background:#4b0082; background: linear-gradient(160deg,#5b12a8,#3d0070);
   border: 3px solid #ffc933; border-radius: 16px; padding: 22px;
   margin: 20px 0; }
+.logobox { background:#ffffff; border-radius: 16px; padding: 18px 22px;
+  margin: 10px auto 18px; max-width: 560px; text-align: center; }
+.logobox img { width: 100%; height: auto; display: block; }
 .truthbox { border: 3px solid #ffc933; border-radius: 14px;
   padding: 22px; margin: 26px 0; background: #3d0070; text-align: left; }
 .truthbox .mast { font-size: 14px; font-weight: bold; letter-spacing: 2px;
@@ -246,7 +249,7 @@ FOOTER = """
 
 # ---------------------------------------------------------------- landing
 LANDING = """
-<h1>AOBE <span class="gold">Serve</span></h1>
+<div class="logobox"><img src="/logo.png" alt="AOBE Serve — aobeserve.com"></div>
 <p class="mission">We serve the ones who serve.</p>
 
 <div class="card">
@@ -307,6 +310,13 @@ LANDING = """
   <p><a class="btn" href="https://aobepublishing.com">See how it works</a></p>
 </div>
 """ + FOOTER
+
+
+@app.route("/logo.png")
+def logo():
+    from flask import Response
+    data = (BASE_DIR / "serve-logo.png").read_bytes()
+    return Response(data, mimetype="image/png")
 
 
 @app.route("/")

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""AOBE Serve — aobeserve (church volunteer scheduling).
+"""AOBE Serve — aobeserve (volunteer scheduling for churches and
+sports leagues).
 
-One simple tool for churches: line up your serve teams, let volunteers
-block out the days they cannot serve, and send automatic reminders so
-nobody forgets their Sunday.
+One simple tool: line up your teams (churches) or crews (leagues),
+let volunteers block out the days they cannot serve or work, and send
+automatic reminders so nobody forgets their day. Each account picks
+its kind at signup (the org_type column) and the app speaks its words —
+Service/Team/Sunday for churches, Game/Crew for sports leagues.
 
 Built by Randy Payne / AOBE. Name source: Revelation 22:13 (KJV) —
 "I am Alpha and Omega, the beginning and the end, the first and the
@@ -61,6 +64,74 @@ app.secret_key = os.environ.get("AOBE_SERVE_SECRET", "dev-only-change-me")
 PRICE_LINE = ("$37.77 a month. Every church. Every feature. "
               "No per-piece fees. No contract. Cancel anytime.")
 
+# ------------------------------------------------------- org vocabulary
+# One mapping drives every word the signed-in app, the volunteer pages,
+# and the reminder emails use. Churches hear Service/Team/Sunday words;
+# sports leagues hear Game/Crew words and neutral day language. The
+# church values reproduce the original wording exactly — a church's
+# experience does not change.
+WORDS = {
+    "church": {
+        "event": "Service", "events": "Services",
+        "group": "Team", "groups": "Teams",
+        "group_lower": "team", "groups_lower": "teams",
+        "verb": "serve", "verb_3rd": "serves",
+        "org_word": "church",
+        "default_label": "Sunday Service",
+        "event_examples": "Sunday Service, Christmas Eve",
+        "group_examples": "Worship, Greeters, Nursery, Sound",
+        "events_heading": "Coming Sundays",
+        "no_events": "No Sundays on the calendar yet. Add one below.",
+        "home_title": "Your church home",
+        "back_home": "Back to your church home",
+        "count_word": "serving",
+        "fallback_group": "Serve team",
+        "vol_title": "Your serve page",
+        "days_heading": "Your days to serve",
+        "lineup_heading": "Who serves this day?",
+    },
+    "sports": {
+        "event": "Game", "events": "Games",
+        "group": "Crew", "groups": "Crews",
+        "group_lower": "crew", "groups_lower": "crews",
+        "verb": "work", "verb_3rd": "works",
+        "org_word": "league",
+        "default_label": "Game",
+        "event_examples": "League Game, Playoff Final",
+        "group_examples": ("Referees, Field Managers, Chain Crew, "
+                           "Scorekeepers, Concessions"),
+        "events_heading": "Coming Games",
+        "no_events": "No games on the calendar yet. Add one below.",
+        "home_title": "Your league home",
+        "back_home": "Back to your league home",
+        "count_word": "assigned",
+        "fallback_group": "Crew",
+        "vol_title": "Your crew page",
+        "days_heading": "Your game days",
+        "lineup_heading": "Who works this game?",
+    },
+}
+
+# One-tap starter crews offered to a sports org that has no crews yet.
+STARTER_CREWS = ["Referees", "Field Managers", "Chain Crew",
+                 "Scorekeepers", "Concessions"]
+
+
+def org_type_of(row):
+    """'church' or 'sports' for a churches/people row or reminder dict.
+    Anything missing or unknown is a church (the original org type)."""
+    if row is None:
+        return "church"
+    try:
+        t = row["org_type"]
+    except (IndexError, KeyError, TypeError):
+        return "church"
+    return t if t in WORDS else "church"
+
+
+def words_for(row):
+    return WORDS[org_type_of(row)]
+
 # ---------------------------------------------------------------- database
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS churches (
@@ -69,7 +140,8 @@ CREATE TABLE IF NOT EXISTS churches (
     contact_name TEXT NOT NULL,
     email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    org_type TEXT NOT NULL DEFAULT 'church'
 );
 CREATE TABLE IF NOT EXISTS teams (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,6 +193,13 @@ def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.executescript(SCHEMA)
+    # Migration: databases created before org types existed have no
+    # org_type column. Add it; every existing row becomes a church,
+    # which is exactly what they all are.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(churches)")}
+    if "org_type" not in cols:
+        conn.execute("ALTER TABLE churches ADD COLUMN org_type"
+                     " TEXT NOT NULL DEFAULT 'church'")
     conn.commit()
     conn.close()
 
@@ -247,6 +326,15 @@ FOOTER = """
 </footer>
 """
 
+FOOTER_SPORTS = FOOTER.replace("From the first Sunday to the last.",
+                               "From the first game to the last.")
+
+
+def footer_for(row):
+    """Footer for signed-in and volunteer pages: churches get the
+    original footer; sports orgs get the game-day tagline."""
+    return FOOTER_SPORTS if org_type_of(row) == "sports" else FOOTER
+
 # ---------------------------------------------------------------- landing
 LANDING = """
 <div class="logobox"><img src="/logo.png" alt="AOBE Serve — aobeserve.com"></div>
@@ -327,11 +415,16 @@ def landing():
 # ---------------------------------------------------------------- auth
 SIGNUP = """
 <h1>Start your <span class="gold">free month</span></h1>
-<p>One church, one account. No card needed. Your first month is free —
-try it with one team.</p>
+<p>One account. No card needed. Your first month is free —
+try it with one team or crew.</p>
 <div class="card plain">
 <form method="post" action="/signup">
-  <label>Church name</label>
+  <label>What are you scheduling?</label>
+  <label class="checkline"><input type="radio" name="org_type"
+    value="church" checked> A church</label>
+  <label class="checkline"><input type="radio" name="org_type"
+    value="sports"> A sports league</label>
+  <label>Church or league name</label>
   <input type="text" name="church_name" required>
   <label>Your name</label>
   <input type="text" name="contact_name" required>
@@ -339,7 +432,7 @@ try it with one team.</p>
   <input type="email" name="email" required>
   <label>Pick a password</label>
   <input type="password" name="password" required>
-  <button class="btn" type="submit">Create my church account</button>
+  <button class="btn" type="submit">Create my account</button>
 </form>
 <p>Already have an account? <a href="/login">Log in</a></p>
 </div>
@@ -367,6 +460,9 @@ def signup():
         contact = request.form.get("contact_name", "").strip()
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
+        org_type = request.form.get("org_type", "church")
+        if org_type not in WORDS:
+            org_type = "church"
         if not (church_name and contact and email and password):
             flash("Please fill in every line.")
             return page("Sign up", SIGNUP)
@@ -374,16 +470,19 @@ def signup():
         try:
             cur = db.execute(
                 "INSERT INTO churches (name, contact_name, email,"
-                " password_hash, created_at) VALUES (?,?,?,?,?)",
+                " password_hash, created_at, org_type)"
+                " VALUES (?,?,?,?,?,?)",
                 (church_name, contact, email,
-                 generate_password_hash(password), date.today().isoformat()))
+                 generate_password_hash(password),
+                 date.today().isoformat(), org_type))
             db.commit()
         except sqlite3.IntegrityError:
             flash("That email already has an account. Try logging in.")
             return page("Sign up", SIGNUP)
         session["church_id"] = cur.lastrowid
         flash("Welcome! Your free month has started. "
-              "First step: make a team and add your people.")
+              f"First step: make a {WORDS[org_type]['group_lower']}"
+              " and add your people.")
         return redirect(url_for("dashboard"))
     return page("Sign up", SIGNUP)
 
@@ -413,6 +512,7 @@ def logout():
 @login_required
 def dashboard():
     church = current_church()
+    W = words_for(church)
     db = get_db()
     teams = db.execute(
         "SELECT t.*, (SELECT COUNT(*) FROM people p WHERE p.team_id = t.id)"
@@ -425,48 +525,60 @@ def dashboard():
 
     team_rows = "".join(
         f"<tr><td><strong>{t['name']}</strong></td><td>{t['n']} people</td></tr>"
-        for t in teams) or "<tr><td>No teams yet. Make your first team below.</td></tr>"
+        for t in teams) or (
+        f"<tr><td>No {W['groups_lower']} yet. Make your first"
+        f" {W['group_lower']} below.</td></tr>")
     svc_rows = ""
     for s in services:
         n = db.execute(
             "SELECT COUNT(*) c FROM assignments WHERE service_id = ?",
             (s["id"],)).fetchone()["c"]
         svc_rows += (f"<tr><td>{pretty_date(s['service_date'])}</td>"
-                     f"<td>{s['label']}</td><td>{n} serving</td>"
+                     f"<td>{s['label']}</td><td>{n} {W['count_word']}</td>"
                      f"<td><a href='/app/service/{s['id']}'>Line up this day</a></td></tr>")
     if not svc_rows:
-        svc_rows = "<tr><td>No Sundays on the calendar yet. Add one below.</td></tr>"
+        svc_rows = f"<tr><td>{W['no_events']}</td></tr>"
+
+    starter = ""
+    if org_type_of(church) == "sports" and not teams:
+        btns = "".join(
+            f'<button class="btn small" type="submit" name="name"'
+            f' value="{n}">{n}</button>' for n in STARTER_CREWS)
+        starter = ('<form method="post" action="/app/teams">'
+                   "<p><strong>Tap to add a starter crew:</strong></p>"
+                   f"{btns}</form>")
 
     body = f"""
 <h1>{church['name']}</h1>
 <p class="mission">We serve the ones who serve.</p>
-<p><a href="/app/people">People &amp; teams list</a> ·
+<p><a href="/app/people">People &amp; {W['groups_lower']} list</a> ·
 <a href="/app/billing">Price &amp; paying</a> ·
 <a href="/logout">Log out</a></p>
 
 <div class="card">
-  <h2>Your teams</h2>
+  <h2>Your {W['groups_lower']}</h2>
   <table>{team_rows}</table>
+  {starter}
   <form method="post" action="/app/teams">
-    <label>New team name (like Worship, Greeters, Nursery, Sound)</label>
+    <label>New {W['group_lower']} name (like {W['group_examples']})</label>
     <input type="text" name="name" required>
-    <button class="btn small" type="submit">Add team</button>
+    <button class="btn small" type="submit">Add {W['group_lower']}</button>
   </form>
 </div>
 
 <div class="card">
-  <h2>Coming Sundays</h2>
+  <h2>{W['events_heading']}</h2>
   <table>{svc_rows}</table>
   <form method="post" action="/app/services">
     <label>Pick a date</label>
     <input type="date" name="service_date" required>
-    <label>What is it? (like Sunday Service, Christmas Eve)</label>
-    <input type="text" name="label" value="Sunday Service">
+    <label>What is it? (like {W['event_examples']})</label>
+    <input type="text" name="label" value="{W['default_label']}">
     <button class="btn small" type="submit">Add this day</button>
   </form>
 </div>
-""" + FOOTER
-    return page("Your church home", body)
+""" + footer_for(church)
+    return page(W["home_title"], body)
 
 
 @app.route("/app/teams", methods=["POST"])
@@ -479,7 +591,7 @@ def add_team():
         db.execute("INSERT INTO teams (church_id, name) VALUES (?,?)",
                    (church["id"], name))
         db.commit()
-        flash(f"Team added: {name}")
+        flash(f"{words_for(church)['group']} added: {name}")
     return redirect(url_for("dashboard"))
 
 
@@ -488,7 +600,8 @@ def add_team():
 def add_service():
     church = current_church()
     d = request.form.get("service_date", "").strip()
-    label = request.form.get("label", "").strip() or "Sunday Service"
+    label = (request.form.get("label", "").strip()
+             or words_for(church)["default_label"])
     if d:
         db = get_db()
         db.execute(
@@ -504,6 +617,7 @@ def add_service():
 @login_required
 def people_page():
     church = current_church()
+    W = words_for(church)
     db = get_db()
     teams = db.execute(
         "SELECT * FROM teams WHERE church_id = ? ORDER BY name",
@@ -525,14 +639,14 @@ def people_page():
         rows = "<tr><td>No people yet. Add your first person below.</td></tr>"
 
     body = f"""
-<h1>People <span class="gold">&amp; teams</span></h1>
-<p><a href="/app">← Back to your church home</a></p>
+<h1>People <span class="gold">&amp; {W['groups_lower']}</span></h1>
+<p><a href="/app">← {W['back_home']}</a></p>
 <div class="card">
   <h2>Your people</h2>
-  <table><tr><th>Name</th><th>Team</th><th>Email</th><th>Personal page</th></tr>
+  <table><tr><th>Name</th><th>{W['group']}</th><th>Email</th><th>Personal page</th></tr>
   {rows}</table>
   <p class="small">Send each person their own page link. On that page they see
-  when they serve, and they can mark the days they can't serve.
+  when they {W['verb']}, and they can mark the days they can't {W['verb']}.
   No password needed — the link itself is the key. Don't post it in public.</p>
 </div>
 
@@ -543,7 +657,7 @@ def people_page():
     <input type="text" name="name" required>
     <label>Email</label>
     <input type="email" name="email" required>
-    <label>Team</label>
+    <label>{W['group']}</label>
     <select name="team_id">{team_options}</select>
     <button class="btn" type="submit">Add person</button>
   </form>
@@ -552,8 +666,8 @@ def people_page():
 <div class="card plain">
   <h2>Add a whole list at once (CSV file)</h2>
   <p>Make a simple spreadsheet with three columns:
-  <strong>name, email, team</strong> — one person per row, first row is the
-  column names. Save it as a CSV file and pick it here. Teams that don't
+  <strong>name, email, {W['group_lower']}</strong> — one person per row, first row is the
+  column names. Save it as a CSV file and pick it here. {W['groups']} that don't
   exist yet get made for you.</p>
   <form method="post" action="/app/import" enctype="multipart/form-data">
     <label>Your CSV file</label>
@@ -561,8 +675,8 @@ def people_page():
     <button class="btn" type="submit">Bring in the list</button>
   </form>
 </div>
-""" + FOOTER
-    return page("People & teams", body)
+""" + footer_for(church)
+    return page(f"People & {W['groups_lower']}", body)
 
 
 def _add_person(db, church_id, name, email, team_id):
@@ -599,8 +713,8 @@ def import_csv():
     reader = csv.DictReader(io.StringIO(text))
     fields = {(h or "").strip().lower() for h in (reader.fieldnames or [])}
     if not {"name", "email"} <= fields:
-        flash("That file needs columns named name, email, and team. "
-              "Nothing was added.")
+        flash("That file needs columns named name, email, and "
+              f"{words_for(church)['group_lower']}. Nothing was added.")
         return redirect(url_for("people_page"))
     db = get_db()
     teams = {t["name"].strip().lower(): t["id"] for t in db.execute(
@@ -609,7 +723,7 @@ def import_csv():
     for row in reader:
         name = (row.get("name") or "").strip()
         email = (row.get("email") or "").strip().lower()
-        team_name = (row.get("team") or "").strip()
+        team_name = (row.get("team") or row.get("crew") or "").strip()
         if not name or not email:
             continue
         team_id = None
@@ -633,6 +747,7 @@ def import_csv():
 @login_required
 def service_page(service_id):
     church = current_church()
+    W = words_for(church)
     db = get_db()
     svc = db.execute(
         "SELECT * FROM services WHERE id = ? AND church_id = ?",
@@ -663,7 +778,7 @@ def service_page(service_id):
         db.commit()
         if blocked_names:
             flash("Saved — but heads up: " + ", ".join(blocked_names) +
-                  " marked this day as one they can't serve. "
+                  f" marked this day as one they can't {W['verb']}. "
                   "You may want to check with them.")
         else:
             flash("Saved. This day's lineup is set.")
@@ -691,31 +806,31 @@ def service_page(service_id):
             checked = " checked" if p["id"] in assigned else ""
             note = ""
             if p["id"] in blocked:
-                note = (' <span class="blocked">— can\'t serve this day '
-                        '(they blocked it out)</span>')
+                note = (f' <span class="blocked">— can\'t {W["verb"]} '
+                        'this day (they blocked it out)</span>')
             lines += (f'<label class="checkline">'
                       f'<input type="checkbox" name="person_id" '
                       f'value="{p["id"]}"{checked}> {p["name"]}{note}</label>')
         sections += f"<h3>{t['name']}</h3>{lines}"
     if not sections:
-        sections = ("<p>No people on any team yet. "
+        sections = (f"<p>No people on any {W['group_lower']} yet. "
                     "<a href='/app/people'>Add people first</a>.</p>")
 
     body = f"""
 <h1>{pretty_date(svc['service_date'])}</h1>
 <p class="mission">{svc['label']} — {church['name']}</p>
-<p><a href="/app">← Back to your church home</a></p>
+<p><a href="/app">← {W['back_home']}</a></p>
 <div class="card plain">
-  <h2>Who serves this day?</h2>
-  <p>Tick the box by each person who serves. Then hit Save.
-  If someone marked this day as one they can't serve, you'll see it
+  <h2>{W['lineup_heading']}</h2>
+  <p>Tick the box by each person who {W['verb_3rd']}. Then hit Save.
+  If someone marked this day as one they can't {W['verb']}, you'll see it
   in red by their name — and we'll warn you if you pick them anyway.</p>
   <form method="post">
     {sections}
     <button class="btn" type="submit">Save this day's lineup</button>
   </form>
 </div>
-""" + FOOTER
+""" + footer_for(church)
     return page("Line up a day", body)
 
 
@@ -724,12 +839,14 @@ def service_page(service_id):
 def volunteer_page(token):
     db = get_db()
     person = db.execute(
-        "SELECT p.*, c.name AS church_name, t.name AS team_name"
+        "SELECT p.*, c.name AS church_name, c.org_type AS org_type,"
+        " t.name AS team_name"
         " FROM people p JOIN churches c ON c.id = p.church_id"
         " LEFT JOIN teams t ON t.id = p.team_id WHERE p.token = ?",
         (token,)).fetchone()
     if not person:
         abort(404)
+    W = words_for(person)
 
     if request.method == "POST":
         action = request.form.get("action", "")
@@ -741,13 +858,14 @@ def volunteer_page(token):
                 (person["church_id"], person["id"], bdate))
             db.commit()
             flash(f"Done — you marked {pretty_date(bdate)} "
-                  "as a day you can't serve.")
+                  f"as a day you can't {W['verb']}.")
         elif action == "unblock" and bdate:
             db.execute(
                 "DELETE FROM blockouts WHERE person_id = ?"
                 " AND block_date = ?", (person["id"], bdate))
             db.commit()
-            flash(f"Removed — you can serve on {pretty_date(bdate)} again.")
+            flash(f"Removed — you can {W['verb']} on "
+                  f"{pretty_date(bdate)} again.")
         return redirect(url_for("volunteer_page", token=token))
 
     jobs = db.execute(
@@ -768,35 +886,35 @@ def volunteer_page(token):
             f"<td><form method='post' style='display:inline'>"
             f"<input type='hidden' name='action' value='unblock'>"
             f"<input type='hidden' name='block_date' value='{b['block_date']}'>"
-            f"<button class='btn small' type='submit'>I can serve after all</button>"
+            f"<button class='btn small' type='submit'>I can {W['verb']} after all</button>"
             f"</form></td></tr>")
     if not block_rows:
         block_rows = "<tr><td>You haven't blocked out any days.</td></tr>"
 
     body = f"""
 <h1>Hello, <span class="gold">{person['name']}</span></h1>
-<p class="mission">{person['church_name']} — {person['team_name'] or 'Serve team'}</p>
+<p class="mission">{person['church_name']} — {person['team_name'] or W['fallback_group']}</p>
 
 <div class="card">
-  <h2>Your days to serve</h2>
+  <h2>{W['days_heading']}</h2>
   <table>{job_rows}</table>
   <p class="small">We'll send you a reminder email before each day.</p>
 </div>
 
 <div class="card plain">
-  <h2>Days you can't serve</h2>
+  <h2>Days you can't {W['verb']}</h2>
   <p>Going out of town? Big day at work? Pick the date and tap the button.
-  Your team leader will see it when they make the lineup.</p>
+  Your {W['group_lower']} leader will see it when they make the lineup.</p>
   <table>{block_rows}</table>
   <form method="post">
     <input type="hidden" name="action" value="block">
-    <label>Pick a day you can't serve</label>
+    <label>Pick a day you can't {W['verb']}</label>
     <input type="date" name="block_date" required>
     <button class="btn" type="submit">Block out this day</button>
   </form>
 </div>
-""" + FOOTER
-    return page("Your serve page", body)
+""" + footer_for(person)
+    return page(W["vol_title"], body)
 
 
 # ---------------------------------------------------------------- billing
@@ -804,30 +922,31 @@ def volunteer_page(token):
 @login_required
 def billing():
     church = current_church()
+    W = words_for(church)
     if STRIPE_LINK:
         pay_block = f"""
   <p>When you're ready, tap the button. It takes you to our safe payment
-  page. You pay by card. After you pay, your church stays on, month to
+  page. You pay by card. After you pay, your {W['org_word']} stays on, month to
   month, at $37.77. Cancel anytime — no fees, no contract, no hard
   feelings.</p>
   <p><a class="btn" href="{STRIPE_LINK}">Pay $37.77 a month</a></p>"""
     else:
-        pay_block = """
+        pay_block = f"""
   <p><strong>Payment link coming right after launch — your free month runs either way.</strong> When paying opens, it works like this: you pay
-  by card on our safe payment page, your church stays on month to month at
+  by card on our safe payment page, your {W['org_word']} stays on month to month at
   $37.77, and you can cancel anytime — no fees, no contract.</p>"""
     body = f"""
 <h1>Price <span class="gold">&amp; paying</span></h1>
-<p><a href="/app">← Back to your church home</a></p>
+<p><a href="/app">← {W['back_home']}</a></p>
 <div class="card">
   <h2>One price. No fine print.</h2>
   <p class="price">{PRICE_LINE}</p>
   <p>{church['name']} started its free month on
   {pretty_date(church['created_at'])}. The free month is a pilot —
-  try it with one team and see if it fits your church.</p>
+  try it with one {W['group_lower']} and see if it fits your {W['org_word']}.</p>
   {pay_block}
 </div>
-""" + FOOTER
+""" + footer_for(church)
     return page("Price & paying", body)
 
 
@@ -835,9 +954,9 @@ def billing():
 def find_due_reminders(db, today=None, days_before=(3, 1)):
     """Assignments whose service date is `days_before` days after today.
 
-    Returns a list of dicts: name, email, church_name, team_name,
-    service_date, label, days_away. Pure selection logic — no sending —
-    so it can be tested on its own.
+    Returns a list of dicts: name, email, church_name, org_type,
+    team_name, service_date, label, days_away. Pure selection logic —
+    no sending — so it can be tested on its own.
     """
     today = today or date.today()
     out = []
@@ -845,6 +964,7 @@ def find_due_reminders(db, today=None, days_before=(3, 1)):
         target = (today + timedelta(days=days)).isoformat()
         rows = db.execute(
             "SELECT p.name, p.email, c.name AS church_name,"
+            " c.org_type AS org_type,"
             " t.name AS team_name, s.service_date, s.label"
             " FROM assignments a"
             " JOIN people p ON p.id = a.person_id"
@@ -857,6 +977,41 @@ def find_due_reminders(db, today=None, days_before=(3, 1)):
             d["days_away"] = days
             out.append(d)
     return out
+
+
+def reminder_message(d):
+    """(subject, body) for one due-reminder dict. Wording follows the
+    org's own vocabulary: churches get the original serve wording,
+    sports orgs get Game/Crew wording. Pure — no sending — so the
+    wording can be tested on its own."""
+    W = words_for(d)
+    when = ("today" if d["days_away"] == 0 else
+            "tomorrow" if d["days_away"] == 1 else
+            f"in {d['days_away']} days")
+    if org_type_of(d) == "sports":
+        crew = d["team_name"] or W["group"]
+        subject = f"Reminder: Game {when} at {d['church_name']}"
+        body = (
+            f"Hello {d['name']},\n\n"
+            f"This is a friendly reminder from AOBE Serve.\n"
+            f"You are set to work a Game with the {crew} Crew "
+            f"at {d['church_name']} "
+            f"({d['label']}) on {pretty_date(d['service_date'])} — "
+            f"that's {when}.\n\n"
+            f"Thank you for helping out.\n"
+            f"We serve the ones who serve.\n")
+        return subject, body
+    subject = (f"Reminder: you serve {when} "
+               f"at {d['church_name']}")
+    body = (
+        f"Hello {d['name']},\n\n"
+        f"This is a friendly reminder from AOBE Serve.\n"
+        f"You are set to serve at {d['church_name']} "
+        f"({d['label']}) on {pretty_date(d['service_date'])} — "
+        f"that's {when}.\n\n"
+        f"Thank you for serving.\n"
+        f"We serve the ones who serve.\n")
+    return subject, body
 
 
 def send_reminders(today=None):
@@ -875,7 +1030,8 @@ def send_reminders(today=None):
     if not host:
         for d in due:
             print(f"[reminders] SMTP not set — would email {d['email']}: "
-                  f"you serve {d['service_date']} at {d['church_name']}",
+                  f"you {words_for(d)['verb']} {d['service_date']} "
+                  f"at {d['church_name']}",
                   file=sys.stderr)
         return len(due), 0
     port = int(os.environ.get("SMTP_PORT", "587"))
@@ -888,22 +1044,12 @@ def send_reminders(today=None):
         if user:
             smtp.login(user, password)
         for d in due:
-            when = ("today" if d["days_away"] == 0 else
-                    "tomorrow" if d["days_away"] == 1 else
-                    f"in {d['days_away']} days")
+            subject, body = reminder_message(d)
             msg = EmailMessage()
             msg["From"] = sender
             msg["To"] = d["email"]
-            msg["Subject"] = (f"Reminder: you serve {when} "
-                              f"at {d['church_name']}")
-            msg.set_content(
-                f"Hello {d['name']},\n\n"
-                f"This is a friendly reminder from AOBE Serve.\n"
-                f"You are set to serve at {d['church_name']} "
-                f"({d['label']}) on {pretty_date(d['service_date'])} — "
-                f"that's {when}.\n\n"
-                f"Thank you for serving.\n"
-                f"We serve the ones who serve.\n")
+            msg["Subject"] = subject
+            msg.set_content(body)
             smtp.send_message(msg)
             sent += 1
     return len(due), sent

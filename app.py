@@ -1730,6 +1730,92 @@ def reminder_message(d):
     return subject, body
 
 
+def _reminder_sort_key(d):
+    """Chronological order for one person's day: timed spots first,
+    in time order; untimed spots after, by label then assignment."""
+    return ((d.get("start_time") or "99:99"), d.get("label") or "",
+            d["assignment_id"])
+
+
+def group_reminder_assignments(due):
+    """Group due-reminder dicts by (org, person, date) — the unit a
+    reminder email now covers. Each group is sorted in time order;
+    groups come out in org / person / date order. A person with one
+    spot that day gets a one-assignment group, which the send path
+    renders with the original single reminder, unchanged."""
+    groups = {}
+    for d in due:
+        key = (d["church_id"], d["person_id"], d["service_date"])
+        groups.setdefault(key, []).append(d)
+    out = []
+    for key in sorted(groups, key=lambda k: (
+            groups[k][0]["church_name"], groups[k][0]["name"], k[2])):
+        out.append(sorted(groups[key], key=_reminder_sort_key))
+    return out
+
+
+def _digest_line(d):
+    """One spot as one line of a combined reminder, in time order.
+    Sports: time — field — age group — home vs away — the job.
+    Church: time — service — team/role. Missing facts drop out."""
+    at = pretty_time(d.get("start_time")) or "Time to be set"
+    job = job_text(d)
+    if org_type_of(d) == "sports":
+        parts = [at]
+        field = (d.get("field") or "").strip()
+        if field:
+            parts.append(field if field.lower().startswith("field")
+                         else f"Field {field}")
+        if (d.get("age_group") or "").strip():
+            parts.append(d["age_group"].strip())
+        home = (d.get("home_team") or "").strip()
+        away = (d.get("away_team") or "").strip()
+        if home and away:
+            parts.append(f"{home} vs {away}")
+        elif home or away:
+            parts.append(home or away)
+        if len(parts) == 1 and (d.get("label") or "").strip():
+            parts.append(d["label"].strip())
+        parts.append(job)
+        return " — ".join(parts)
+    return " — ".join([at, (d.get("label") or "").strip(), job])
+
+
+def reminder_group_message(assignments):
+    """(subject, body) for one person's whole day. A single spot
+    renders the original reminder_message, byte for byte. Two or
+    more spots render ONE combined email listing every spot in
+    time order — never a pile of separate emails."""
+    if len(assignments) == 1:
+        return reminder_message(assignments[0])
+    rep = assignments[0]
+    W = words_for(rep)
+    when_long = pretty_date(rep["service_date"])
+    lines = "\n".join(f"- {_digest_line(d)}" for d in assignments)
+    n = len(assignments)
+    if org_type_of(rep) == "sports":
+        subject = f"Reminder: your {n} games tomorrow"
+        body = (
+            f"Hello {rep['name']},\n\n"
+            f"This is a friendly reminder from AOBE Serve.\n"
+            f"You have {n} games tomorrow, {when_long}, "
+            f"at {rep['church_name']}:\n\n"
+            f"{lines}\n\n"
+            f"Thank you for helping out.\n"
+            f"We serve the ones who serve.\n")
+        return subject, body
+    subject = f"Reminder: your {n} serving spots tomorrow"
+    body = (
+        f"Hello {rep['name']},\n\n"
+        f"This is a friendly reminder from AOBE Serve.\n"
+        f"You have {n} serving spots tomorrow, {when_long}, "
+        f"at {rep['church_name']}:\n\n"
+        f"{lines}\n\n"
+        f"Thank you for serving.\n"
+        f"We serve the ones who serve.\n")
+    return subject, body
+
+
 def _smtp_configured():
     return bool(os.environ.get("SMTP_HOST", "").strip())
 
@@ -1776,16 +1862,23 @@ def _already_logged(conn, assignment_id, status):
 def send_reminders(now=None):
     """Run the day-before reminder scan once.
 
-    For each of tomorrow's assignments (tomorrow in each org's own
-    timezone) not already sent: claim it in reminder_log, then send.
-    A claim that fails to send is removed, so the next run retries
-    it — and successes are never repeated. When SMTP is not set up,
-    each due reminder is logged once as 'would_send' (and printed)
-    instead of emailed, so the whole pipeline can be exercised
-    before real mail exists.
+    Tomorrow's assignments (tomorrow in each org's own timezone)
+    are grouped by (org, person, date): one spot gets the original
+    single reminder; two or more spots get ONE combined email
+    listing the whole day in time order. Every assignment in a
+    group is claimed in reminder_log before the one delivery and
+    marked 'sent' after it, so a re-run sends nothing twice and no
+    assignment is ever skipped. A group that fails to send has its
+    claims removed (and a 'failed' row per assignment), so the
+    next run retries the whole group. When SMTP is not set up,
+    each due group is logged once as 'would_send' — one row per
+    assignment, all carrying the one combined subject — instead
+    of emailed, so the whole pipeline can be exercised before
+    real mail exists.
 
-    Returns (due_count, sent_count): due = reminders that needed
-    action this run (new sends + new would-sends).
+    Returns (due_count, sent_count): due = reminder EMAILS that
+    needed action this run (new sends + new would-sends) — a
+    combined email counts once; sent = emails actually sent.
     """
     init_db()
     conn = connect_db()
@@ -1793,41 +1886,61 @@ def send_reminders(now=None):
         due = find_due_reminders(conn, now=now)
         acted = 0
         sent = 0
-        for d in due:
-            aid = d["assignment_id"]
-            if _already_logged(conn, aid, "sent"):
+        for group in group_reminder_assignments(due):
+            # Only assignments never yet sent take part. (In
+            # would-send mode, assignments already logged as
+            # 'would_send' drop out below as well.)
+            actionable = [d for d in group
+                          if not _already_logged(conn,
+                                                 d["assignment_id"],
+                                                 "sent")]
+            if not actionable:
                 continue
-            subject, body = reminder_message(d)
+            rep = actionable[0]
             if not _smtp_configured():
-                if not _already_logged(conn, aid, "would_send"):
+                actionable = [d for d in actionable
+                              if not _already_logged(
+                                  conn, d["assignment_id"],
+                                  "would_send")]
+                if not actionable:
+                    continue
+                subject, _body = reminder_group_message(actionable)
+                for d in actionable:
                     _log_reminder(conn, d, "would_send",
                                   f"{subject} — {d['email']}")
-                    conn.commit()
-                    acted += 1
+                conn.commit()
+                acted += 1
                 print(f"[reminders] SMTP not set — would email "
-                      f"{d['email']}: {subject}", file=sys.stderr)
+                      f"{rep['email']}: {subject}", file=sys.stderr)
                 continue
-            # Claim first (a 'sent' row with detail 'claimed' is
-            # upgraded after delivery). A UNIQUE-less claim is still
-            # safe here because runs are serialized by the callers;
-            # the check-then-insert keeps duplicates out.
-            _log_reminder(conn, d, "claimed", subject)
+            subject, body = reminder_group_message(actionable)
+            # Claim first (one 'claimed' row per assignment, all
+            # upgraded to 'sent' after the single delivery). A
+            # UNIQUE-less claim is still safe here because runs
+            # are serialized by the callers; the check-then-insert
+            # keeps duplicates out.
+            for d in actionable:
+                _log_reminder(conn, d, "claimed", subject)
             conn.commit()
             try:
-                _deliver(d["email"], subject, body)
-            except Exception as exc:  # retry on the next run
-                conn.execute(
-                    "DELETE FROM reminder_log WHERE assignment_id = ?"
-                    " AND status = 'claimed'", (aid,))
-                _log_reminder(conn, d, "failed", str(exc)[:200])
+                _deliver(rep["email"], subject, body)
+            except Exception as exc:  # retry the group next run
+                for d in actionable:
+                    conn.execute(
+                        "DELETE FROM reminder_log"
+                        " WHERE assignment_id = ?"
+                        " AND status = 'claimed'",
+                        (d["assignment_id"],))
+                    _log_reminder(conn, d, "failed", str(exc)[:200])
                 conn.commit()
-                print(f"[reminders] send failed for {d['email']}: "
+                print(f"[reminders] send failed for {rep['email']}: "
                       f"{exc}", file=sys.stderr)
                 continue
-            conn.execute(
-                "UPDATE reminder_log SET status = 'sent'"
-                " WHERE assignment_id = ? AND status = 'claimed'",
-                (aid,))
+            for d in actionable:
+                conn.execute(
+                    "UPDATE reminder_log SET status = 'sent'"
+                    " WHERE assignment_id = ? AND status = 'claimed'",
+                    (d["assignment_id"],))
             conn.commit()
             acted += 1
             sent += 1
@@ -1843,6 +1956,13 @@ def pending_reminders(db, church_id, now=None):
     return [d for d in find_due_reminders(db, now=now)
             if d["church_id"] == church_id
             and not _already_logged(db, d["assignment_id"], "sent")]
+
+
+def pending_reminder_groups(db, church_id, now=None):
+    """pending_reminders, grouped the way the emails go out: one
+    group per (person, date) — a combined send counts once."""
+    return group_reminder_assignments(
+        pending_reminders(db, church_id, now=now))
 
 
 @app.route("/reminders/run", methods=["POST"])
@@ -1862,12 +1982,20 @@ def reminders_page():
     church = current_church()
     W = words_for(church)
     db = get_db()
-    pend = pending_reminders(db, church["id"])
+    pend = pending_reminder_groups(db, church["id"])
     rows = ""
-    for d in pend:
-        subject, _body = reminder_message(d)
+    for group in pend:
+        d = group[0]
+        if len(group) == 1:
+            job = job_text(d)
+        elif org_type_of(d) == "sports":
+            job = (f"{len(group)} games: "
+                   + ", ".join(job_text(x) for x in group))
+        else:
+            job = (f"{len(group)} serving spots: "
+                   + ", ".join(job_text(x) for x in group))
         rows += (f"<tr><td><strong>{d['name']}</strong></td>"
-                 f"<td>{d['email']}</td><td>{job_text(d)}</td>"
+                 f"<td>{d['email']}</td><td>{job}</td>"
                  f"<td>{pretty_date(d['service_date'])}</td></tr>")
     if not rows:
         rows = ("<tr><td>Nobody is on the list for tomorrow yet, or "
@@ -1875,10 +2003,24 @@ def reminders_page():
     log = db.execute(
         "SELECT l.*, p.name AS person_name FROM reminder_log l"
         " JOIN people p ON p.id = l.person_id"
-        " WHERE l.church_id = ? ORDER BY l.id DESC LIMIT 25",
+        " WHERE l.church_id = ? ORDER BY l.id DESC LIMIT 100",
         (church["id"],)).fetchall()
-    log_rows = ""
+    # One email, one row: the assignments covered by a single
+    # (possibly combined) send share person, day, status, detail
+    # and timestamp, so they fold into a single record row.
+    folded = []
+    seen_keys = set()
     for e in log:
+        key = (e["person_id"], e["event_date"], e["status"],
+               e["detail"], e["created_at"])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        folded.append(e)
+        if len(folded) >= 25:
+            break
+    log_rows = ""
+    for e in folded:
         word = {"sent": "Sent", "would_send": "Would send (mail not "
                 "set up yet)", "failed": "Failed — will try again",
                 "claimed": "Sending…"}.get(e["status"], e["status"])
@@ -1900,8 +2042,10 @@ def reminders_page():
   <h2>How it works</h2>
   <p>When a person is put on the list for a day, they get <strong>one
   reminder email the day before</strong> — with the date, the time, and
-  the job they are to do. It sends itself. Nobody has to press
-  anything, and nobody ever gets two for the same day.</p>
+  the job they are to do. If they have more than one spot that day,
+  every spot is listed in that one email, in time order. It sends
+  itself. Nobody has to press anything, and nobody ever gets two
+  for the same day.</p>
   {mail_note}
 </div>
 <div class="card plain">

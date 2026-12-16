@@ -78,7 +78,10 @@ venv/bin/python reminders.py
   get ONE reminder email the day before, naming the date, the time,
   and the job they are to do. Automatic: the in-app scheduler
   (`AOBE_SERVE_SCHEDULER=1`), `reminders.py`, or `POST /reminders/run`
-  scans tomorrow's assignments. The app remembers what it sent, so
+  scans tomorrow's assignments. "Tomorrow" is each org's own
+  tomorrow, in the org's timezone (set on the Price & paying page;
+  orgs that never pick one run on America/New_York) — never the
+  server's UTC date. The app remembers what it sent, so
   nobody ever gets two for the same slot, and a failed send is
   retried on the next run. Without SMTP settings the reminders are
   computed and recorded as "would send" — the pipeline is fully

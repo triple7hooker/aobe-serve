@@ -56,9 +56,10 @@ import os
 import secrets
 import sqlite3
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from flask import (Flask, abort, flash, g, redirect, render_template_string,
                    request, session, url_for)
@@ -150,6 +151,63 @@ def org_type_of(row):
 def words_for(row):
     return WORDS[org_type_of(row)]
 
+
+# ------------------------------------------------------------ timezones
+# Reminders go out the day before — and "tomorrow" has to mean the
+# org's own tomorrow. The server clock is UTC (Render), which is
+# already into the next day while a US org is still in its evening,
+# so each org carries its own timezone (churches.org_timezone, set on
+# the Price & paying page) and reminder selection works in it.
+# Orgs that never picked one run on the default below.
+DEFAULT_TIMEZONE = "America/New_York"
+ORG_TIMEZONES = [
+    ("America/New_York", "Eastern — New York"),
+    ("America/Chicago", "Central — Chicago"),
+    ("America/Denver", "Mountain — Denver"),
+    ("America/Phoenix", "Arizona — Phoenix"),
+    ("America/Los_Angeles", "Pacific — Los Angeles"),
+    ("America/Anchorage", "Alaska — Anchorage"),
+    ("Pacific/Honolulu", "Hawaii — Honolulu"),
+    ("UTC", "UTC"),
+]
+_TIMEZONE_NAMES = {name for name, _label in ORG_TIMEZONES}
+_TIMEZONE_LABELS = dict(ORG_TIMEZONES)
+
+
+def org_timezone_of(row):
+    """The org's IANA timezone name. Anything missing or not on the
+    list falls back to DEFAULT_TIMEZONE."""
+    if row is None:
+        return DEFAULT_TIMEZONE
+    try:
+        tz = row["org_timezone"]
+    except (IndexError, KeyError, TypeError, ValueError):
+        return DEFAULT_TIMEZONE
+    return tz if tz in _TIMEZONE_NAMES else DEFAULT_TIMEZONE
+
+
+def _zone(tz_name):
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def _as_utc(now):
+    """Normalize an injectable clock: None means right now; a naive
+    datetime is read as UTC."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now
+
+
+def org_tomorrow(row, now=None):
+    """Tomorrow's date in the org's own timezone."""
+    now = _as_utc(now)
+    local_today = now.astimezone(_zone(org_timezone_of(row))).date()
+    return local_today + timedelta(days=1)
+
 # ---------------------------------------------------------------- database
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS churches (
@@ -159,7 +217,8 @@ SCHEMA = [
         email TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        org_type TEXT NOT NULL DEFAULT 'church'
+        org_type TEXT NOT NULL DEFAULT 'church',
+        org_timezone TEXT NOT NULL DEFAULT 'America/New_York'
     )""",
     """CREATE TABLE IF NOT EXISTS teams (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -230,7 +289,9 @@ SCHEMA = [
 # Columns added after the first ship; init_db adds any that are
 # missing so an old database upgrades in place.
 ADDED_COLUMNS = {
-    "churches": [("org_type", "TEXT NOT NULL DEFAULT 'church'")],
+    "churches": [("org_type", "TEXT NOT NULL DEFAULT 'church'"),
+                 ("org_timezone",
+                  "TEXT NOT NULL DEFAULT 'America/New_York'")],
     "services": [("start_time", "TEXT NOT NULL DEFAULT ''"),
                  ("field", "TEXT NOT NULL DEFAULT ''"),
                  ("age_group", "TEXT NOT NULL DEFAULT ''"),
@@ -1311,6 +1372,11 @@ def billing():
   <p><strong>Payment link coming right after launch — your free month runs either way.</strong> When paying opens, it works like this: you pay
   by card on our safe payment page, your {W['org_word']} stays on month to month at
   $37.77, and you can cancel anytime — no fees, no contract.</p>"""
+    tz_now = org_timezone_of(church)
+    tz_options = "".join(
+        f'<option value="{name}"'
+        f'{" selected" if name == tz_now else ""}>{label}</option>'
+        for name, label in ORG_TIMEZONES)
     body = f"""
 <h1>Price <span class="gold">&amp; paying</span></h1>
 <p><a href="/app">← {W['back_home']}</a></p>
@@ -1322,8 +1388,36 @@ def billing():
   try it with one {W['group_lower']} and see if it fits your {W['org_word']}.</p>
   {pay_block}
 </div>
+<div class="card plain">
+  <h2>Your timezone</h2>
+  <p>Reminder emails go out the day before, by <strong>your</strong>
+  clock — so "tomorrow" has to mean your tomorrow, not the
+  server's. Pick the timezone your {W['org_word']} is in.</p>
+  <form method="post" action="/app/timezone">
+    <label>Timezone</label>
+    <select name="org_timezone">{tz_options}</select>
+    <button class="btn small" type="submit">Save timezone</button>
+  </form>
+</div>
 """ + footer_for(church)
     return page("Price & paying", body)
+
+
+@app.route("/app/timezone", methods=["POST"])
+@login_required
+def set_timezone():
+    church = current_church()
+    tz = request.form.get("org_timezone", "").strip()
+    if tz not in _TIMEZONE_NAMES:
+        flash("That timezone is not on the list — nothing changed.")
+        return redirect(url_for("billing"))
+    db = get_db()
+    db.execute("UPDATE churches SET org_timezone = ? WHERE id = ?",
+               (tz, church["id"]))
+    db.commit()
+    flash(f"Timezone saved: {_TIMEZONE_LABELS[tz]}. "
+          "Reminders now follow that clock.")
+    return redirect(url_for("billing"))
 
 
 # ---------------------------------------------------------------- reminders
@@ -1331,11 +1425,19 @@ def billing():
 # serve, or to work a game — they get ONE reminder email the DAY
 # BEFORE, naming the date, the time, and the job they are to do.
 # Automatic: a scheduler (in-app thread, POST /reminders/run, or
-# reminders.py) scans tomorrow's assignments. The reminder_log table
+# reminders.py) scans tomorrow's assignments — tomorrow in each
+# org's own timezone, never the server's. The reminder_log table
 # is the memory: a 'sent' row for an assignment means never again; a
 # failed send leaves no 'sent' row, so the next run tries again.
-def find_due_reminders(db, today=None):
+def find_due_reminders(db, now=None):
     """Assignments whose event is TOMORROW — the day-before set.
+
+    "Tomorrow" is each org's own tomorrow, worked out in the org's
+    timezone (churches.org_timezone), never the server's date: the
+    server runs on UTC, which rolls into the next day hours before
+    a US org's evening ends. `now` is an injectable aware UTC
+    datetime (default: right now) so the selection can be tested
+    against a fixed clock.
 
     Returns dicts with everything a reminder needs: who, their email,
     the org and its type, their team/crew (if any), the one-person
@@ -1343,13 +1445,22 @@ def find_due_reminders(db, today=None):
     Pure selection — no sending, no dedupe — so it can be tested on
     its own. send_reminders applies the dedupe on top.
     """
-    today = today or date.today()
-    target = (today + timedelta(days=1)).isoformat()
+    now = _as_utc(now)
+    orgs = db.execute(
+        "SELECT id, org_timezone FROM churches").fetchall()
+    targets = {}
+    for o in orgs:
+        targets[o["id"]] = org_tomorrow(o, now).isoformat()
+    if not targets:
+        return []
+    dates = tuple(sorted(set(targets.values())))
+    marks = ",".join("?" * len(dates))
     rows = db.execute(
         "SELECT a.id AS assignment_id, a.person_id, a.service_id,"
         " a.role, a.indy,"
         " p.name, p.email, c.id AS church_id, c.name AS church_name,"
-        " c.org_type AS org_type, t.name AS team_name,"
+        " c.org_type AS org_type, c.org_timezone AS org_timezone,"
+        " t.name AS team_name,"
         " s.service_date, s.label, s.start_time, s.field,"
         " s.age_group, s.home_team, s.away_team"
         " FROM assignments a"
@@ -1357,11 +1468,13 @@ def find_due_reminders(db, today=None):
         " JOIN churches c ON c.id = p.church_id"
         " JOIN services s ON s.id = a.service_id"
         " LEFT JOIN teams t ON t.id = p.team_id"
-        " WHERE s.service_date = ?"
-        " ORDER BY c.name, p.name", (target,)).fetchall()
+        f" WHERE s.service_date IN ({marks})"
+        " ORDER BY c.name, p.name", dates).fetchall()
     out = []
     for r in rows:
         d = dict(r)
+        if d["service_date"] != targets.get(d["church_id"]):
+            continue
         d["days_away"] = 1
         out.append(d)
     return out
@@ -1465,15 +1578,16 @@ def _already_logged(conn, assignment_id, status):
         " AND status = ?", (assignment_id, status)).fetchone() is not None
 
 
-def send_reminders(today=None):
+def send_reminders(now=None):
     """Run the day-before reminder scan once.
 
-    For each of tomorrow's assignments not already sent: claim it in
-    reminder_log, then send. A claim that fails to send is removed,
-    so the next run retries it — and successes are never repeated.
-    When SMTP is not set up, each due reminder is logged once as
-    'would_send' (and printed) instead of emailed, so the whole
-    pipeline can be exercised before real mail exists.
+    For each of tomorrow's assignments (tomorrow in each org's own
+    timezone) not already sent: claim it in reminder_log, then send.
+    A claim that fails to send is removed, so the next run retries
+    it — and successes are never repeated. When SMTP is not set up,
+    each due reminder is logged once as 'would_send' (and printed)
+    instead of emailed, so the whole pipeline can be exercised
+    before real mail exists.
 
     Returns (due_count, sent_count): due = reminders that needed
     action this run (new sends + new would-sends).
@@ -1481,7 +1595,7 @@ def send_reminders(today=None):
     init_db()
     conn = connect_db()
     try:
-        due = find_due_reminders(conn, today=today)
+        due = find_due_reminders(conn, now=now)
         acted = 0
         sent = 0
         for d in due:
@@ -1527,10 +1641,11 @@ def send_reminders(today=None):
         conn.close()
 
 
-def pending_reminders(db, church_id, today=None):
+def pending_reminders(db, church_id, now=None):
     """Tomorrow's reminders for one org that have not been sent yet —
-    what the coordinator's Reminders page shows."""
-    return [d for d in find_due_reminders(db, today=today)
+    what the coordinator's Reminders page shows. Tomorrow is the
+    org's own tomorrow, in its timezone."""
+    return [d for d in find_due_reminders(db, now=now)
             if d["church_id"] == church_id
             and not _already_logged(db, d["assignment_id"], "sent")]
 

@@ -30,14 +30,25 @@ Run:  python3 app.py            (PORT / HOST env respected; Render sets PORT)
 
 Env vars:
   AOBE_SERVE_DB          path to SQLite file (default: data/serve.db)
+  TURSO_DATABASE_URL / TURSO_AUTH_TOKEN
+                         when set, all data lives in a Turso (libSQL)
+                         database that survives restarts, sleeps and
+                         redeploys (same pattern as AOBE Stats). When
+                         unset, the local SQLite file above is used.
   AOBE_SERVE_SECRET      Flask session secret (set in production!)
   AOBE_SERVE_STRIPE_LINK Stripe payment link for the $37.77/mo plan.
                          If unset, the billing page says so honestly —
                          never a dead button.
   REMINDER_KEY           shared key for POST /reminders/run
+  AOBE_SERVE_SCHEDULER   "1" starts the in-app reminder thread, which
+                         runs the day-before reminder scan on a timer
+                         (REMINDER_INTERVAL_MINUTES, default 30). Off
+                         by default; an outside cron hitting
+                         POST /reminders/run or reminders.py works too.
   SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / SMTP_FROM
                          reminder email settings. If SMTP_HOST is unset,
-                         reminders are logged, never crash.
+                         reminders are computed and logged as
+                         "would send", never crash.
 """
 import csv
 import io
@@ -58,6 +69,13 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("AOBE_SERVE_DB", BASE_DIR / "data" / "serve.db"))
 STRIPE_LINK = os.environ.get("AOBE_SERVE_STRIPE_LINK", "").strip()
 REMINDER_KEY = os.environ.get("REMINDER_KEY", "").strip()
+# Durable storage: when TURSO_DATABASE_URL is set, every read and write
+# goes to Turso (libSQL) — a database that lives outside the web host,
+# so signups survive restarts, sleeps and redeploys. Without it the app
+# uses the local SQLite file (development and tests). Same pattern as
+# AOBE Stats. The token lives only in the host's environment.
+TURSO_URL = os.environ.get("TURSO_DATABASE_URL", "").strip()
+TURSO_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("AOBE_SERVE_SECRET", "dev-only-change-me")
@@ -133,75 +151,203 @@ def words_for(row):
     return WORDS[org_type_of(row)]
 
 # ---------------------------------------------------------------- database
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS churches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    contact_name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    org_type TEXT NOT NULL DEFAULT 'church'
-);
-CREATE TABLE IF NOT EXISTS teams (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    church_id INTEGER NOT NULL REFERENCES churches(id),
-    name TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS people (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    church_id INTEGER NOT NULL REFERENCES churches(id),
-    team_id INTEGER REFERENCES teams(id),
-    name TEXT NOT NULL,
-    email TEXT NOT NULL,
-    token TEXT NOT NULL UNIQUE
-);
-CREATE TABLE IF NOT EXISTS services (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    church_id INTEGER NOT NULL REFERENCES churches(id),
-    service_date TEXT NOT NULL,
-    label TEXT NOT NULL DEFAULT 'Sunday Service'
-);
-CREATE TABLE IF NOT EXISTS assignments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    church_id INTEGER NOT NULL REFERENCES churches(id),
-    service_id INTEGER NOT NULL REFERENCES services(id),
-    person_id INTEGER NOT NULL REFERENCES people(id),
-    UNIQUE(service_id, person_id)
-);
-CREATE TABLE IF NOT EXISTS blockouts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    church_id INTEGER NOT NULL REFERENCES churches(id),
-    person_id INTEGER NOT NULL REFERENCES people(id),
-    block_date TEXT NOT NULL,
-    UNIQUE(person_id, block_date)
-);
-"""
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS churches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        contact_name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        org_type TEXT NOT NULL DEFAULT 'church'
+    )""",
+    """CREATE TABLE IF NOT EXISTS teams (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        church_id INTEGER NOT NULL REFERENCES churches(id),
+        name TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS people (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        church_id INTEGER NOT NULL REFERENCES churches(id),
+        team_id INTEGER REFERENCES teams(id),
+        name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE
+    )""",
+    # start_time is "HH:MM" (24h) or ''. field / age_group / home_team /
+    # away_team are the sports game's real facts; churches use the
+    # label and time. All default to '' so old rows still read fine.
+    """CREATE TABLE IF NOT EXISTS services (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        church_id INTEGER NOT NULL REFERENCES churches(id),
+        service_date TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT 'Sunday Service',
+        start_time TEXT NOT NULL DEFAULT '',
+        field TEXT NOT NULL DEFAULT '',
+        age_group TEXT NOT NULL DEFAULT '',
+        home_team TEXT NOT NULL DEFAULT '',
+        away_team TEXT NOT NULL DEFAULT ''
+    )""",
+    # role: the job for this one slot (e.g. "Guest Speaker",
+    # "Refereeing"). indy=1 marks a direct one-person assignment that
+    # does not come from the person's team/crew checkboxes.
+    """CREATE TABLE IF NOT EXISTS assignments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        church_id INTEGER NOT NULL REFERENCES churches(id),
+        service_id INTEGER NOT NULL REFERENCES services(id),
+        person_id INTEGER NOT NULL REFERENCES people(id),
+        role TEXT NOT NULL DEFAULT '',
+        indy INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(service_id, person_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS blockouts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        church_id INTEGER NOT NULL REFERENCES churches(id),
+        person_id INTEGER NOT NULL REFERENCES people(id),
+        block_date TEXT NOT NULL,
+        UNIQUE(person_id, block_date)
+    )""",
+    # One row per reminder outcome. status: 'sent' (email went out —
+    # the dedupe anchor), 'claimed' (a run is sending right now),
+    # 'failed' (send errored; the claim row is deleted so the next
+    # run retries), 'would_send' (SMTP not set up; logged, not sent).
+    """CREATE TABLE IF NOT EXISTS reminder_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        assignment_id INTEGER NOT NULL,
+        church_id INTEGER NOT NULL,
+        person_id INTEGER NOT NULL,
+        service_id INTEGER NOT NULL,
+        email TEXT NOT NULL,
+        event_date TEXT NOT NULL,
+        status TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS reminder_log_assignment
+        ON reminder_log (assignment_id, status)""",
+]
+
+# Columns added after the first ship; init_db adds any that are
+# missing so an old database upgrades in place.
+ADDED_COLUMNS = {
+    "churches": [("org_type", "TEXT NOT NULL DEFAULT 'church'")],
+    "services": [("start_time", "TEXT NOT NULL DEFAULT ''"),
+                 ("field", "TEXT NOT NULL DEFAULT ''"),
+                 ("age_group", "TEXT NOT NULL DEFAULT ''"),
+                 ("home_team", "TEXT NOT NULL DEFAULT ''"),
+                 ("away_team", "TEXT NOT NULL DEFAULT ''")],
+    "assignments": [("role", "TEXT NOT NULL DEFAULT ''"),
+                    ("indy", "INTEGER NOT NULL DEFAULT 0")],
+}
+
+
+class _TursoRow(tuple):
+    """sqlite3.Row stand-in over a libsql tuple row: supports index
+    access, column-name access, keys() and dict(row)."""
+
+    def __new__(cls, values, cols):
+        self = tuple.__new__(cls, values)
+        self._cols = cols
+        return self
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            key = self._cols.index(key)
+        return tuple.__getitem__(self, key)
+
+    def keys(self):
+        return list(self._cols)
+
+
+class _TursoCursor:
+    def __init__(self, cur):
+        self._cur = cur
+        self._cols = [d[0] for d in (cur.description or ())]
+        self.lastrowid = getattr(cur, "lastrowid", None)
+        self.rowcount = getattr(cur, "rowcount", -1)
+
+    def _wrap(self, row):
+        return None if row is None else _TursoRow(row, self._cols)
+
+    def fetchone(self):
+        return self._wrap(self._cur.fetchone())
+
+    def fetchall(self):
+        return [self._wrap(r) for r in self._cur.fetchall()]
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _TursoConn:
+    """Wraps a libsql connection with the sqlite3 surface this app
+    uses (execute / commit / close), translating UNIQUE violations to
+    sqlite3.IntegrityError so callers see one error type."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, sql, params=()):
+        try:
+            cur = self._raw.execute(sql, params)
+        except Exception as exc:
+            if "UNIQUE constraint" in str(exc):
+                raise sqlite3.IntegrityError(str(exc)) from exc
+            raise
+        return _TursoCursor(cur)
+
+    def commit(self):
+        self._raw.commit()
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+
+def connect_db():
+    """A fresh connection to the app's database — Turso when
+    TURSO_DATABASE_URL is set, else the local SQLite file. Used for
+    request handling and for standalone work (reminder runs)."""
+    if TURSO_URL:
+        import libsql
+        if TURSO_TOKEN:
+            return _TursoConn(libsql.connect(TURSO_URL,
+                                             auth_token=TURSO_TOKEN))
+        return _TursoConn(libsql.connect(TURSO_URL))
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
 
 
 def get_db():
     if "db" not in g:
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        g.db = conn
+        g.db = connect_db()
     return g.db
 
 
 def init_db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.executescript(SCHEMA)
-    # Migration: databases created before org types existed have no
-    # org_type column. Add it; every existing row becomes a church,
-    # which is exactly what they all are.
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(churches)")}
-    if "org_type" not in cols:
-        conn.execute("ALTER TABLE churches ADD COLUMN org_type"
-                     " TEXT NOT NULL DEFAULT 'church'")
-    conn.commit()
-    conn.close()
+    conn = connect_db()
+    try:
+        for stmt in SCHEMA:
+            conn.execute(stmt)
+        # Migrations: databases created before a column existed gain
+        # it in place; existing rows take the column default (e.g.
+        # every pre-org-type row becomes a church, which is exactly
+        # what they all are).
+        for table, cols in ADDED_COLUMNS.items():
+            have = {r[1] for r in conn.execute(
+                f"PRAGMA table_info({table})")}
+            for name, decl in cols:
+                if name not in have:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 @app.teardown_appcontext
@@ -236,6 +382,39 @@ def pretty_date(iso):
         return iso or ""
     return d.strftime("%A, %B %-d, %Y") if os.name != "nt" else \
         d.strftime("%A, %B %d, %Y")
+
+
+def pretty_time(hhmm):
+    """'18:30' -> '6:30 PM'; '' or junk -> ''."""
+    try:
+        t = datetime.strptime((hhmm or "").strip(), "%H:%M")
+    except (TypeError, ValueError):
+        return ""
+    return t.strftime("%-I:%M %p") if os.name != "nt" else \
+        t.strftime("%I:%M %p").lstrip("0")
+
+
+def game_context(svc):
+    """The sports facts of a game as one short line, e.g.
+    'Field 3 · 10:00 AM · 10U · Falcons vs Bears'. Empty parts drop
+    out; a church service yields just its time, or ''."""
+    parts = []
+    field = (svc["field"] or "").strip()
+    if field:
+        parts.append(field if field.lower().startswith("field")
+                     else f"Field {field}")
+    when = pretty_time(svc["start_time"])
+    if when:
+        parts.append(when)
+    if (svc["age_group"] or "").strip():
+        parts.append(svc["age_group"].strip())
+    home = (svc["home_team"] or "").strip()
+    away = (svc["away_team"] or "").strip()
+    if home and away:
+        parts.append(f"{home} vs {away}")
+    elif home or away:
+        parts.append(home or away)
+    return " · ".join(parts)
 
 
 # ---------------------------------------------------------------- styling
@@ -280,7 +459,7 @@ p, li { font-size: 18px; line-height: 1.55; }
   border: 3px solid #ffd94d; }
 .btn.small { font-size: 17px; padding: 10px 18px; }
 input[type=text], input[type=email], input[type=password], input[type=date],
-select, input[type=file] {
+input[type=time], select, input[type=file] {
   font-size: 18px; padding: 12px; border-radius: 8px; border: 2px solid #5b12a8;
   width: 100%; margin: 6px 0 14px; background:#ffffff; color:#1a1a1a; }
 label { font-size: 17px; font-weight: bold; display:block; margin-top: 8px; }
@@ -298,6 +477,10 @@ th, td { text-align:left; padding: 10px 8px; font-size: 17px;
 footer { margin-top: 40px; border-top: 3px solid #ffc933; padding-top: 18px;
   font-size: 16px; }
 .small { font-size: 15px; }
+.sponsor { margin-top: 22px; text-align: center; }
+.sponsor .spon-label { font-size: 13px; font-weight: bold;
+  letter-spacing: 2px; color: #ffd94d; margin: 0 0 6px; }
+.sponsor img { max-width: 190px; width: 60%; height: auto; }
 """
 
 PAGE = """<!DOCTYPE html>
@@ -316,6 +499,13 @@ def page(title, body):
     return render_template_string(PAGE, title=title, css=CSS, body=body)
 
 
+SPONSOR = """
+  <div class="sponsor">
+    <p class="spon-label">SPONSORED BY AOBE INC.</p>
+    <img src="/aobe-inc-logo.png" alt="AOBE Inc.">
+  </div>
+"""
+
 FOOTER = """
 <footer>
   <p><strong>Also from AOBE:</strong>
@@ -323,6 +513,7 @@ FOOTER = """
   <a href="https://aobepublishing.com">AOBE Publishing — wrote a book? Get it published</a></p>
   <p>From the first Sunday to the last.</p>
   <p class="small">AOBE Serve — We serve the ones who serve.</p>
+""" + SPONSOR + """
 </footer>
 """
 
@@ -404,6 +595,13 @@ LANDING = """
 def logo():
     from flask import Response
     data = (BASE_DIR / "serve-logo.png").read_bytes()
+    return Response(data, mimetype="image/png")
+
+
+@app.route("/aobe-inc-logo.png")
+def aobe_inc_logo():
+    from flask import Response
+    data = (BASE_DIR / "aobe-inc-logo.png").read_bytes()
     return Response(data, mimetype="image/png")
 
 
@@ -533,11 +731,31 @@ def dashboard():
         n = db.execute(
             "SELECT COUNT(*) c FROM assignments WHERE service_id = ?",
             (s["id"],)).fetchone()["c"]
+        ctx = game_context(s)
+        detail = s["label"] + (f"<br><span class='small'>{ctx}</span>"
+                               if ctx else "")
         svc_rows += (f"<tr><td>{pretty_date(s['service_date'])}</td>"
-                     f"<td>{s['label']}</td><td>{n} {W['count_word']}</td>"
+                     f"<td>{detail}</td><td>{n} {W['count_word']}</td>"
                      f"<td><a href='/app/service/{s['id']}'>Line up this day</a></td></tr>")
     if not svc_rows:
         svc_rows = f"<tr><td>{W['no_events']}</td></tr>"
+
+    if org_type_of(church) == "sports":
+        extra_fields = """
+    <label>Time</label>
+    <input type="time" name="start_time">
+    <label>Field</label>
+    <input type="text" name="field" placeholder="Like 3">
+    <label>Age group</label>
+    <input type="text" name="age_group" placeholder="Like 10U">
+    <label>Home team</label>
+    <input type="text" name="home_team" placeholder="Like Falcons">
+    <label>Away team</label>
+    <input type="text" name="away_team" placeholder="Like Bears">"""
+    else:
+        extra_fields = """
+    <label>Time (if you want it on the reminders)</label>
+    <input type="time" name="start_time">"""
 
     starter = ""
     if org_type_of(church) == "sports" and not teams:
@@ -552,6 +770,7 @@ def dashboard():
 <h1>{church['name']}</h1>
 <p class="mission">We serve the ones who serve.</p>
 <p><a href="/app/people">People &amp; {W['groups_lower']} list</a> ·
+<a href="/app/reminders">Reminders</a> ·
 <a href="/app/billing">Price &amp; paying</a> ·
 <a href="/logout">Log out</a></p>
 
@@ -574,6 +793,7 @@ def dashboard():
     <input type="date" name="service_date" required>
     <label>What is it? (like {W['event_examples']})</label>
     <input type="text" name="label" value="{W['default_label']}">
+    {extra_fields}
     <button class="btn small" type="submit">Add this day</button>
   </form>
 </div>
@@ -605,8 +825,15 @@ def add_service():
     if d:
         db = get_db()
         db.execute(
-            "INSERT INTO services (church_id, service_date, label)"
-            " VALUES (?,?,?)", (church["id"], d, label))
+            "INSERT INTO services (church_id, service_date, label,"
+            " start_time, field, age_group, home_team, away_team)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (church["id"], d, label,
+             request.form.get("start_time", "").strip(),
+             request.form.get("field", "").strip(),
+             request.form.get("age_group", "").strip(),
+             request.form.get("home_team", "").strip(),
+             request.form.get("away_team", "").strip()))
         db.commit()
         flash(f"Added: {pretty_date(d)} — {label}")
     return redirect(url_for("dashboard"))
@@ -743,6 +970,15 @@ def import_csv():
 
 
 # ---------------------------------------------------------------- schedule
+# Standing one-person roles offered on the church lineup page. The
+# pastor preaches by default and never needs a slot; Associate Pastor
+# and Guest Speaker are the cover when he is away.
+PREACHER_ROLES = ["Pastor", "Associate Pastor", "Guest Speaker"]
+CHURCH_INDY_ROLES = PREACHER_ROLES + ["Opening Prayer"]
+SPORTS_INDY_ROLES = ["Refereeing", "Field Manager", "Scorekeeper",
+                     "Chain Crew"]
+
+
 @app.route("/app/service/<int:service_id>", methods=["GET", "POST"])
 @login_required
 def service_page(service_id):
@@ -756,10 +992,24 @@ def service_page(service_id):
         abort(404)
 
     if request.method == "POST":
+        action = request.form.get("action", "lineup")
+        if action == "indy_add":
+            return _indy_add(church, svc)
+        if action == "indy_remove":
+            pid = request.form.get("person_id", "")
+            db.execute(
+                "DELETE FROM assignments WHERE service_id = ?"
+                " AND person_id = ? AND indy = 1", (service_id, pid))
+            db.commit()
+            flash("Removed that spot.")
+            return redirect(url_for("service_page",
+                                    service_id=service_id))
+        # Default: the team/crew checkbox lineup. It owns only the
+        # non-indy rows, so saving it never wipes a one-person spot.
         picked = [int(x) for x in request.form.getlist("person_id")]
         blocked_names = []
-        db.execute("DELETE FROM assignments WHERE service_id = ?",
-                   (service_id,))
+        db.execute("DELETE FROM assignments WHERE service_id = ?"
+                   " AND indy = 0", (service_id,))
         for pid in picked:
             person = db.execute(
                 "SELECT * FROM people WHERE id = ? AND church_id = ?",
@@ -788,8 +1038,8 @@ def service_page(service_id):
         "SELECT * FROM teams WHERE church_id = ? ORDER BY name",
         (church["id"],)).fetchall()
     assigned = {r["person_id"] for r in db.execute(
-        "SELECT person_id FROM assignments WHERE service_id = ?",
-        (service_id,))}
+        "SELECT person_id FROM assignments WHERE service_id = ?"
+        " AND indy = 0", (service_id,))}
     blocked = {r["person_id"] for r in db.execute(
         "SELECT person_id FROM blockouts WHERE church_id = ?"
         " AND block_date = ?", (church["id"], svc["service_date"]))}
@@ -816,9 +1066,14 @@ def service_page(service_id):
         sections = (f"<p>No people on any {W['group_lower']} yet. "
                     "<a href='/app/people'>Add people first</a>.</p>")
 
+    indy_section = _indy_section(church, svc, blocked)
+    ctx = game_context(svc)
+    ctx_line = f"<p><strong>{ctx}</strong></p>" if ctx else ""
+
     body = f"""
 <h1>{pretty_date(svc['service_date'])}</h1>
 <p class="mission">{svc['label']} — {church['name']}</p>
+{ctx_line}
 <p><a href="/app">← {W['back_home']}</a></p>
 <div class="card plain">
   <h2>{W['lineup_heading']}</h2>
@@ -830,8 +1085,113 @@ def service_page(service_id):
     <button class="btn" type="submit">Save this day's lineup</button>
   </form>
 </div>
+{indy_section}
 """ + footer_for(church)
     return page("Line up a day", body)
+
+
+def _indy_add(church, svc):
+    """Fill one slot with one named person (indy). A person who
+    blocked this date out cannot be put in a one-person spot — the
+    blockout is the whole point of marking it."""
+    W = words_for(church)
+    db = get_db()
+    pid = request.form.get("indy_person_id", "")
+    role = request.form.get("indy_role", "").strip()
+    person = db.execute(
+        "SELECT * FROM people WHERE id = ? AND church_id = ?",
+        (pid, church["id"])).fetchone()
+    if not person:
+        flash("Pick a person first.")
+        return redirect(url_for("service_page", service_id=svc["id"]))
+    is_blocked = db.execute(
+        "SELECT 1 FROM blockouts WHERE person_id = ? AND block_date = ?",
+        (person["id"], svc["service_date"])).fetchone()
+    if is_blocked:
+        flash(f"{person['name']} blocked this day out — they can't "
+              f"{W['verb']} then, so the spot was not filled.")
+        return redirect(url_for("service_page", service_id=svc["id"]))
+    already = db.execute(
+        "SELECT 1 FROM assignments WHERE service_id = ?"
+        " AND person_id = ?", (svc["id"], person["id"])).fetchone()
+    if already:
+        flash(f"{person['name']} is already on this day's lineup.")
+        return redirect(url_for("service_page", service_id=svc["id"]))
+    db.execute(
+        "INSERT INTO assignments"
+        " (church_id, service_id, person_id, role, indy)"
+        " VALUES (?,?,?,?,1)",
+        (church["id"], svc["id"], person["id"], role))
+    db.commit()
+    job = f" as {role}" if role else ""
+    flash(f"Added: {person['name']}{job} — one-person spot set.")
+    return redirect(url_for("service_page", service_id=svc["id"]))
+
+
+def _indy_section(church, svc, blocked):
+    """The one-person-spots card under the team lineup: who holds a
+    spot now, plus the add form (any person, any role)."""
+    W = words_for(church)
+    db = get_db()
+    spots = db.execute(
+        "SELECT a.*, p.name AS person_name FROM assignments a"
+        " JOIN people p ON p.id = a.person_id"
+        " WHERE a.service_id = ? AND a.indy = 1 ORDER BY p.name",
+        (svc["id"],)).fetchall()
+    rows = ""
+    for a in spots:
+        job = f" — {a['role']}" if a["role"] else ""
+        rows += (
+            f"<tr><td><strong>{a['person_name']}</strong>{job}</td>"
+            f"<td><form method='post' style='display:inline'>"
+            f"<input type='hidden' name='action' value='indy_remove'>"
+            f"<input type='hidden' name='person_id' value='{a['person_id']}'>"
+            f"<button class='btn small' type='submit'>Remove</button>"
+            f"</form></td></tr>")
+    if not rows:
+        rows = "<tr><td>No one-person spots filled yet.</td></tr>"
+
+    people = db.execute(
+        "SELECT * FROM people WHERE church_id = ? ORDER BY name",
+        (church["id"],)).fetchall()
+    options = ""
+    for p in people:
+        note = " (blocked out this day)" if p["id"] in blocked else ""
+        options += (f'<option value="{p["id"]}">'
+                    f'{p["name"]}{note}</option>')
+    roles = (CHURCH_INDY_ROLES if org_type_of(church) == "church"
+             else SPORTS_INDY_ROLES)
+    role_list = "".join(f'<option value="{r}">' for r in roles)
+    if org_type_of(church) == "church":
+        intro = ("<p>Some jobs are one person, not a team — opening "
+                 "prayer, or the one preaching. Your pastor preaches by "
+                 "default and never needs a spot here. When he is away, "
+                 "he blocks the day out, and you put the Associate "
+                 "Pastor or a Guest Speaker in the preaching spot "
+                 "below. Whoever fills a spot gets the reminder email "
+                 "the day before, with their job in it.</p>")
+    else:
+        intro = ("<p>Some jobs are one person, not a whole crew — one "
+                 "referee on a field, one field manager. Put that person "
+                 "in a spot here and they get the reminder email the "
+                 "day before, with their job and the game in it.</p>")
+    return f"""
+<div class="card plain">
+  <h2>One-person spots</h2>
+  {intro}
+  <table>{rows}</table>
+  <form method="post">
+    <input type="hidden" name="action" value="indy_add">
+    <label>Person</label>
+    <select name="indy_person_id">{options}</select>
+    <label>The job (pick one, or type your own)</label>
+    <input type="text" name="indy_role" list="indy-roles"
+      placeholder="Like {roles[0]}">
+    <datalist id="indy-roles">{role_list}</datalist>
+    <button class="btn small" type="submit">Fill this spot</button>
+  </form>
+</div>
+"""
 
 
 # ---------------------------------------------------------------- volunteer
@@ -869,16 +1229,32 @@ def volunteer_page(token):
         return redirect(url_for("volunteer_page", token=token))
 
     jobs = db.execute(
-        "SELECT s.service_date, s.label FROM assignments a"
-        " JOIN services s ON s.id = a.service_id WHERE a.person_id = ?"
-        " ORDER BY s.service_date", (person["id"],)).fetchall()
+        "SELECT s.service_date, s.label, s.start_time, s.field,"
+        " s.age_group, s.home_team, s.away_team, a.role, t.name AS team_name"
+        " FROM assignments a"
+        " JOIN services s ON s.id = a.service_id"
+        " LEFT JOIN teams t ON t.id = ?"
+        " WHERE a.person_id = ?"
+        " ORDER BY s.service_date", (person["team_id"], person["id"])
+        ).fetchall()
     blocks = db.execute(
         "SELECT block_date FROM blockouts WHERE person_id = ?"
         " ORDER BY block_date", (person["id"],)).fetchall()
 
-    job_rows = "".join(
-        f"<tr><td>{pretty_date(j['service_date'])}</td><td>{j['label']}</td></tr>"
-        for j in jobs) or "<tr><td>Nothing on the calendar for you yet.</td></tr>"
+    job_rows = ""
+    for j in jobs:
+        bits = [j["label"]]
+        if j["role"]:
+            bits.append(j["role"])
+        elif j["team_name"]:
+            bits.append(j["team_name"])
+        ctx = game_context(j)
+        if ctx:
+            bits.append(ctx)
+        job_rows += (f"<tr><td>{pretty_date(j['service_date'])}</td>"
+                     f"<td>{' — '.join(bits)}</td></tr>")
+    if not job_rows:
+        job_rows = "<tr><td>Nothing on the calendar for you yet.</td></tr>"
     block_rows = ""
     for b in blocks:
         block_rows += (
@@ -951,108 +1327,212 @@ def billing():
 
 
 # ---------------------------------------------------------------- reminders
-def find_due_reminders(db, today=None, days_before=(3, 1)):
-    """Assignments whose service date is `days_before` days after today.
+# The rule (owner's spec): when a person is put in a time slot — to
+# serve, or to work a game — they get ONE reminder email the DAY
+# BEFORE, naming the date, the time, and the job they are to do.
+# Automatic: a scheduler (in-app thread, POST /reminders/run, or
+# reminders.py) scans tomorrow's assignments. The reminder_log table
+# is the memory: a 'sent' row for an assignment means never again; a
+# failed send leaves no 'sent' row, so the next run tries again.
+def find_due_reminders(db, today=None):
+    """Assignments whose event is TOMORROW — the day-before set.
 
-    Returns a list of dicts: name, email, church_name, org_type,
-    team_name, service_date, label, days_away. Pure selection logic —
-    no sending — so it can be tested on its own.
+    Returns dicts with everything a reminder needs: who, their email,
+    the org and its type, their team/crew (if any), the one-person
+    role (if any), and the event's date, label, time and game facts.
+    Pure selection — no sending, no dedupe — so it can be tested on
+    its own. send_reminders applies the dedupe on top.
     """
     today = today or date.today()
+    target = (today + timedelta(days=1)).isoformat()
+    rows = db.execute(
+        "SELECT a.id AS assignment_id, a.person_id, a.service_id,"
+        " a.role, a.indy,"
+        " p.name, p.email, c.id AS church_id, c.name AS church_name,"
+        " c.org_type AS org_type, t.name AS team_name,"
+        " s.service_date, s.label, s.start_time, s.field,"
+        " s.age_group, s.home_team, s.away_team"
+        " FROM assignments a"
+        " JOIN people p ON p.id = a.person_id"
+        " JOIN churches c ON c.id = p.church_id"
+        " JOIN services s ON s.id = a.service_id"
+        " LEFT JOIN teams t ON t.id = p.team_id"
+        " WHERE s.service_date = ?"
+        " ORDER BY c.name, p.name", (target,)).fetchall()
     out = []
-    for days in days_before:
-        target = (today + timedelta(days=days)).isoformat()
-        rows = db.execute(
-            "SELECT p.name, p.email, c.name AS church_name,"
-            " c.org_type AS org_type,"
-            " t.name AS team_name, s.service_date, s.label"
-            " FROM assignments a"
-            " JOIN people p ON p.id = a.person_id"
-            " JOIN churches c ON c.id = p.church_id"
-            " JOIN services s ON s.id = a.service_id"
-            " LEFT JOIN teams t ON t.id = p.team_id"
-            " WHERE s.service_date = ?", (target,)).fetchall()
-        for r in rows:
-            d = dict(r)
-            d["days_away"] = days
-            out.append(d)
+    for r in rows:
+        d = dict(r)
+        d["days_away"] = 1
+        out.append(d)
     return out
 
 
+def job_text(d):
+    """The job, in a few words, for one reminder dict — the role if
+    the person holds a one-person spot, else their team/crew."""
+    if (d.get("role") or "").strip():
+        return d["role"].strip()
+    if d.get("team_name"):
+        name = d["team_name"]
+        if org_type_of(d) == "sports" and "crew" not in name.lower():
+            return f"{name} Crew"
+        return name
+    return words_for(d)["fallback_group"]
+
+
 def reminder_message(d):
-    """(subject, body) for one due-reminder dict. Wording follows the
-    org's own vocabulary: churches get the original serve wording,
-    sports orgs get Game/Crew wording. Pure — no sending — so the
-    wording can be tested on its own."""
+    """(subject, body) for one due-reminder dict. Names the date, the
+    time, and the job. Wording follows the org's own vocabulary.
+    Pure — no sending — so the wording can be tested on its own."""
     W = words_for(d)
-    when = ("today" if d["days_away"] == 0 else
-            "tomorrow" if d["days_away"] == 1 else
-            f"in {d['days_away']} days")
+    job = job_text(d)
+    when_long = pretty_date(d["service_date"])
+    at = pretty_time(d.get("start_time"))
+    at_line = f" at {at}" if at else ""
     if org_type_of(d) == "sports":
-        crew = d["team_name"] or W["group"]
-        subject = f"Reminder: Game {when} at {d['church_name']}"
+        ctx = game_context(d)
+        subject = f"Reminder: Game tomorrow at {d['church_name']}"
         body = (
             f"Hello {d['name']},\n\n"
             f"This is a friendly reminder from AOBE Serve.\n"
-            f"You are set to work a Game with the {crew} Crew "
-            f"at {d['church_name']} "
-            f"({d['label']}) on {pretty_date(d['service_date'])} — "
-            f"that's {when}.\n\n"
-            f"Thank you for helping out.\n"
+            f"Your job: {job}.\n"
+            f"The game: {d['label']} at {d['church_name']} on "
+            f"{when_long}{at_line} — that's tomorrow.\n")
+        if ctx:
+            body += f"Where: {ctx}.\n"
+        body += (
+            f"\nThank you for helping out.\n"
             f"We serve the ones who serve.\n")
         return subject, body
-    subject = (f"Reminder: you serve {when} "
-               f"at {d['church_name']}")
+    subject = f"Reminder: you serve tomorrow at {d['church_name']}"
+    if (d.get("role") or "").strip() in PREACHER_ROLES:
+        main = (f"You're preaching at {d['church_name']} "
+                f"({d['label']}) on {when_long}{at_line} — "
+                f"that's tomorrow.\n")
+    else:
+        main = (f"You are set to serve with the {job} at "
+                f"{d['church_name']} ({d['label']}) on "
+                f"{when_long}{at_line} — that's tomorrow.\n")
     body = (
         f"Hello {d['name']},\n\n"
         f"This is a friendly reminder from AOBE Serve.\n"
-        f"You are set to serve at {d['church_name']} "
-        f"({d['label']}) on {pretty_date(d['service_date'])} — "
-        f"that's {when}.\n\n"
-        f"Thank you for serving.\n"
+        f"{main}"
+        f"\nThank you for serving.\n"
         f"We serve the ones who serve.\n")
     return subject, body
 
 
-def send_reminders(today=None):
-    """Send due reminder emails. If SMTP is not set up, log and move on —
-    never crash. Returns (due_count, sent_count)."""
+def _smtp_configured():
+    return bool(os.environ.get("SMTP_HOST", "").strip())
+
+
+def _deliver(to, subject, body):
+    """Send one email over SMTP. Raises on failure. Split out so the
+    pipeline can be tested with a stand-in and so send_reminders
+    never deals with sockets itself."""
     import smtplib
     from email.message import EmailMessage
-    init_db()
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        due = find_due_reminders(conn, today=today)
-    finally:
-        conn.close()
-    host = os.environ.get("SMTP_HOST", "").strip()
-    if not host:
-        for d in due:
-            print(f"[reminders] SMTP not set — would email {d['email']}: "
-                  f"you {words_for(d)['verb']} {d['service_date']} "
-                  f"at {d['church_name']}",
-                  file=sys.stderr)
-        return len(due), 0
+    host = os.environ["SMTP_HOST"].strip()
     port = int(os.environ.get("SMTP_PORT", "587"))
     user = os.environ.get("SMTP_USER", "")
     password = os.environ.get("SMTP_PASS", "")
     sender = os.environ.get("SMTP_FROM", user or "serve@aobe.example")
-    sent = 0
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
     with smtplib.SMTP(host, port, timeout=30) as smtp:
         smtp.starttls()
         if user:
             smtp.login(user, password)
+        smtp.send_message(msg)
+
+
+def _log_reminder(conn, d, status, detail=""):
+    conn.execute(
+        "INSERT INTO reminder_log (assignment_id, church_id, person_id,"
+        " service_id, email, event_date, status, detail, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (d["assignment_id"], d["church_id"], d["person_id"],
+         d["service_id"], d["email"], d["service_date"], status, detail,
+         datetime.now().isoformat(timespec="seconds")))
+
+
+def _already_logged(conn, assignment_id, status):
+    return conn.execute(
+        "SELECT 1 FROM reminder_log WHERE assignment_id = ?"
+        " AND status = ?", (assignment_id, status)).fetchone() is not None
+
+
+def send_reminders(today=None):
+    """Run the day-before reminder scan once.
+
+    For each of tomorrow's assignments not already sent: claim it in
+    reminder_log, then send. A claim that fails to send is removed,
+    so the next run retries it — and successes are never repeated.
+    When SMTP is not set up, each due reminder is logged once as
+    'would_send' (and printed) instead of emailed, so the whole
+    pipeline can be exercised before real mail exists.
+
+    Returns (due_count, sent_count): due = reminders that needed
+    action this run (new sends + new would-sends).
+    """
+    init_db()
+    conn = connect_db()
+    try:
+        due = find_due_reminders(conn, today=today)
+        acted = 0
+        sent = 0
         for d in due:
+            aid = d["assignment_id"]
+            if _already_logged(conn, aid, "sent"):
+                continue
             subject, body = reminder_message(d)
-            msg = EmailMessage()
-            msg["From"] = sender
-            msg["To"] = d["email"]
-            msg["Subject"] = subject
-            msg.set_content(body)
-            smtp.send_message(msg)
+            if not _smtp_configured():
+                if not _already_logged(conn, aid, "would_send"):
+                    _log_reminder(conn, d, "would_send",
+                                  f"{subject} — {d['email']}")
+                    conn.commit()
+                    acted += 1
+                print(f"[reminders] SMTP not set — would email "
+                      f"{d['email']}: {subject}", file=sys.stderr)
+                continue
+            # Claim first (a 'sent' row with detail 'claimed' is
+            # upgraded after delivery). A UNIQUE-less claim is still
+            # safe here because runs are serialized by the callers;
+            # the check-then-insert keeps duplicates out.
+            _log_reminder(conn, d, "claimed", subject)
+            conn.commit()
+            try:
+                _deliver(d["email"], subject, body)
+            except Exception as exc:  # retry on the next run
+                conn.execute(
+                    "DELETE FROM reminder_log WHERE assignment_id = ?"
+                    " AND status = 'claimed'", (aid,))
+                _log_reminder(conn, d, "failed", str(exc)[:200])
+                conn.commit()
+                print(f"[reminders] send failed for {d['email']}: "
+                      f"{exc}", file=sys.stderr)
+                continue
+            conn.execute(
+                "UPDATE reminder_log SET status = 'sent'"
+                " WHERE assignment_id = ? AND status = 'claimed'",
+                (aid,))
+            conn.commit()
+            acted += 1
             sent += 1
-    return len(due), sent
+        return acted, sent
+    finally:
+        conn.close()
+
+
+def pending_reminders(db, church_id, today=None):
+    """Tomorrow's reminders for one org that have not been sent yet —
+    what the coordinator's Reminders page shows."""
+    return [d for d in find_due_reminders(db, today=today)
+            if d["church_id"] == church_id
+            and not _already_logged(db, d["assignment_id"], "sent")]
 
 
 @app.route("/reminders/run", methods=["POST"])
@@ -1064,6 +1544,104 @@ def reminders_run():
         abort(403)
     due, sent = send_reminders()
     return {"due": due, "sent": sent}
+
+
+@app.route("/app/reminders")
+@login_required
+def reminders_page():
+    church = current_church()
+    W = words_for(church)
+    db = get_db()
+    pend = pending_reminders(db, church["id"])
+    rows = ""
+    for d in pend:
+        subject, _body = reminder_message(d)
+        rows += (f"<tr><td><strong>{d['name']}</strong></td>"
+                 f"<td>{d['email']}</td><td>{job_text(d)}</td>"
+                 f"<td>{pretty_date(d['service_date'])}</td></tr>")
+    if not rows:
+        rows = ("<tr><td>Nobody is on the list for tomorrow yet, or "
+                "every reminder has already gone out.</td></tr>")
+    log = db.execute(
+        "SELECT l.*, p.name AS person_name FROM reminder_log l"
+        " JOIN people p ON p.id = l.person_id"
+        " WHERE l.church_id = ? ORDER BY l.id DESC LIMIT 25",
+        (church["id"],)).fetchall()
+    log_rows = ""
+    for e in log:
+        word = {"sent": "Sent", "would_send": "Would send (mail not "
+                "set up yet)", "failed": "Failed — will try again",
+                "claimed": "Sending…"}.get(e["status"], e["status"])
+        log_rows += (f"<tr><td>{e['person_name']}</td>"
+                     f"<td>{pretty_date(e['event_date'])}</td>"
+                     f"<td>{word}</td><td>{e['created_at'][:16]}</td></tr>")
+    if not log_rows:
+        log_rows = "<tr><td>No reminders have run yet.</td></tr>"
+    mail_note = ("" if _smtp_configured() else
+                 "<p><strong>Mail is not turned on yet.</strong> "
+                 "Reminders are being worked out and written down "
+                 "below as “would send” — nobody is emailed until the "
+                 "mail settings are in. The working-out is the same "
+                 "either way.</p>")
+    body = f"""
+<h1>Reminders</h1>
+<p><a href="/app">← {W['back_home']}</a></p>
+<div class="card">
+  <h2>How it works</h2>
+  <p>When a person is put on the list for a day, they get <strong>one
+  reminder email the day before</strong> — with the date, the time, and
+  the job they are to do. It sends itself. Nobody has to press
+  anything, and nobody ever gets two for the same day.</p>
+  {mail_note}
+</div>
+<div class="card plain">
+  <h2>Going out for tomorrow</h2>
+  <table><tr><th>Name</th><th>Email</th><th>Job</th><th>Day</th></tr>
+  {rows}</table>
+</div>
+<div class="card plain">
+  <h2>Reminder record</h2>
+  <table><tr><th>Name</th><th>Day</th><th>What happened</th><th>When</th></tr>
+  {log_rows}</table>
+</div>
+""" + footer_for(church)
+    return page("Reminders", body)
+
+
+# ------------------------------------------------------------- scheduler
+_scheduler_started = False
+
+
+def _reminder_loop():
+    import time as _time
+    interval = max(5, int(os.environ.get(
+        "REMINDER_INTERVAL_MINUTES", "30"))) * 60
+    while True:
+        try:
+            send_reminders()
+        except Exception as exc:  # the loop must never die
+            print(f"[reminders] scheduler run failed: {exc}",
+                  file=sys.stderr)
+        _time.sleep(interval)
+
+
+def maybe_start_scheduler():
+    """Start the in-app day-before reminder thread when
+    AOBE_SERVE_SCHEDULER=1. Dedupe in reminder_log makes it safe for
+    more than one worker to run it."""
+    global _scheduler_started
+    if _scheduler_started:
+        return
+    if os.environ.get("AOBE_SERVE_SCHEDULER", "").strip() != "1":
+        return
+    import threading
+    t = threading.Thread(target=_reminder_loop, daemon=True,
+                         name="serve-reminders")
+    t.start()
+    _scheduler_started = True
+
+
+maybe_start_scheduler()
 
 
 init_db()

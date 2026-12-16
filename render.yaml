@@ -7,3 +7,32 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.0
+      # Durable storage (Turso) — set the values in the dashboard;
+      # without them the app falls back to the local SQLite file,
+      # which a restart can wipe.
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: AOBE_SERVE_SECRET
+        sync: false
+      # $37.77/mo Stripe payment link (30-day free trial).
+      - key: AOBE_SERVE_STRIPE_LINK
+        sync: false
+      # In-app day-before reminder scheduler.
+      - key: AOBE_SERVE_SCHEDULER
+        value: "1"
+      - key: REMINDER_KEY
+        sync: false
+      # Reminder email (SMTP). Until SMTP_HOST is set, reminders are
+      # computed and logged as "would send" — nothing is emailed.
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false

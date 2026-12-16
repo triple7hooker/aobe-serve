@@ -390,6 +390,200 @@ def get_db():
     return g.db
 
 
+DEMO_PASSWORD = "DemoServe2026!"
+_DEMO_PEOPLE_SPORTS = {
+    "Referees": ["Marcus Reed", "Tyler Brooks", "Jenna Collins",
+                 "David Ortiz"],
+    "Field Managers": ["Joe Martin", "Tom Harris", "Alex Morgan"],
+    "Chain Crew": ["Ben Keller", "Andy Lopez", "Paul Davis",
+                   "Greg Foster"],
+    "Scorekeepers": ["Lisa Nguyen", "Karen Brown", "Emily Wilson"],
+    "Concessions": ["Maria Garcia", "Sarah Johnson", "Amy Carter"],
+}
+_DEMO_PEOPLE_CHURCH = {
+    "Welcome Team": ["Sarah Miller", "James Carter", "Emily Davis",
+                     "Michael Brown"],
+    "Ushers": ["Robert Johnson", "David Williams", "John Smith",
+               "Kevin Lee"],
+    "Worship Team": ["Pastor Daniel Reed", "Anna Wilson",
+                     "Chris Taylor", "Grace Thompson"],
+    "Kids Ministry": ["Laura Martinez", "Katie Anderson",
+                      "Megan Clark"],
+    "Coffee Crew": ["Mark Hendricks", "Tom Baker", "Lisa White"],
+}
+
+
+def _demo_email(name):
+    slug = "".join(ch.lower() if ch.isalnum() else "."
+                   for ch in name).strip(".")
+    while ".." in slug:
+        slug = slug.replace("..", ".")
+    return f"{slug}@demo.example"
+
+
+def _seed_demo_org(conn, *, email, name, contact_name, org_type,
+                   timezone_name, people_by_team):
+    """Create or repair one demo org. People/services/assignments are
+    keyed by their natural demo facts, so a second run only fills gaps
+    and never duplicates the showcase data."""
+    row = conn.execute(
+        "SELECT * FROM churches WHERE email = ?", (email,)).fetchone()
+    if row is None:
+        cur = conn.execute(
+            "INSERT INTO churches (name, contact_name, email,"
+            " password_hash, created_at, org_type, org_timezone)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (name, contact_name, email,
+             generate_password_hash(DEMO_PASSWORD), "2026-12-15",
+             org_type, timezone_name))
+        church_id = cur.lastrowid
+    else:
+        church_id = row["id"]
+        try:
+            password_ok = check_password_hash(
+                row["password_hash"], DEMO_PASSWORD)
+        except Exception:
+            password_ok = False
+        if not password_ok:
+            conn.execute(
+                "UPDATE churches SET password_hash = ? WHERE id = ?",
+                (generate_password_hash(DEMO_PASSWORD), church_id))
+        conn.execute(
+            "UPDATE churches SET name = ?, contact_name = ?,"
+            " org_type = ?, org_timezone = ? WHERE id = ?",
+            (name, contact_name, org_type, timezone_name, church_id))
+
+    team_ids = {}
+    people = {}
+    for team_name, names in people_by_team.items():
+        team = conn.execute(
+            "SELECT id FROM teams WHERE church_id = ? AND name = ?",
+            (church_id, team_name)).fetchone()
+        if team is None:
+            cur = conn.execute(
+                "INSERT INTO teams (church_id, name) VALUES (?,?)",
+                (church_id, team_name))
+            team_id = cur.lastrowid
+        else:
+            team_id = team["id"]
+        team_ids[team_name] = team_id
+        for person_name in names:
+            person_email = _demo_email(person_name)
+            person = conn.execute(
+                "SELECT id FROM people WHERE church_id = ?"
+                " AND email = ?", (church_id, person_email)).fetchone()
+            if person is None:
+                cur = conn.execute(
+                    "INSERT INTO people"
+                    " (church_id, team_id, name, email, token)"
+                    " VALUES (?,?,?,?,?)",
+                    (church_id, team_id, person_name, person_email,
+                     secrets.token_urlsafe(24)))
+                people[person_name] = cur.lastrowid
+            else:
+                people[person_name] = person["id"]
+                conn.execute(
+                    "UPDATE people SET team_id = ?, name = ?"
+                    " WHERE id = ?",
+                    (team_id, person_name, person["id"]))
+    return church_id, team_ids, people
+
+
+def _seed_demo_service(conn, church_id, *, service_date, label,
+                       start_time="", field="", age_group="",
+                       home_team="", away_team=""):
+    row = conn.execute(
+        "SELECT id FROM services WHERE church_id = ?"
+        " AND service_date = ? AND label = ? AND start_time = ?"
+        " AND home_team = ? AND away_team = ?",
+        (church_id, service_date, label, start_time, home_team,
+         away_team)).fetchone()
+    if row is not None:
+        return row["id"]
+    cur = conn.execute(
+        "INSERT INTO services (church_id, service_date, label,"
+        " start_time, field, age_group, home_team, away_team)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (church_id, service_date, label, start_time, field, age_group,
+         home_team, away_team))
+    return cur.lastrowid
+
+
+def _seed_demo_assignment(conn, church_id, service_id, person_id,
+                          role="", indy=0):
+    conn.execute(
+        "INSERT OR IGNORE INTO assignments"
+        " (church_id, service_id, person_id, role, indy)"
+        " VALUES (?,?,?,?,?)",
+        (church_id, service_id, person_id, role, indy))
+    if indy:
+        conn.execute(
+            "UPDATE assignments SET role = ?, indy = 1"
+            " WHERE service_id = ? AND person_id = ?",
+            (role, service_id, person_id))
+
+
+def seed_demo_accounts(conn):
+    """Permanent public demos, rebuilt at every boot if a free-tier
+    database wipe took them away. This intentionally covers only the
+    two demo logins; ordinary customer accounts are never touched."""
+    sports_id, _teams, sports_people = _seed_demo_org(
+        conn, email="demo@aobeserve.com",
+        name="Demo Youth Football League", contact_name="Demo Coach",
+        org_type="sports", timezone_name="America/Denver",
+        people_by_team=_DEMO_PEOPLE_SPORTS)
+
+    game1 = _seed_demo_service(
+        conn, sports_id, service_date="2026-12-19", label="Game 1",
+        start_time="10:00", field="1", age_group="10U",
+        home_team="Falcons", away_team="Bears")
+    game2 = _seed_demo_service(
+        conn, sports_id, service_date="2026-12-19", label="Game 2",
+        start_time="12:30", field="1", age_group="12U",
+        home_team="Hawks", away_team="Wolves")
+    game3 = _seed_demo_service(
+        conn, sports_id, service_date="2026-12-16", label="Game 3",
+        start_time="18:00", field="2", age_group="10U",
+        home_team="Falcons", away_team="Wolves")
+    game1_names = [
+        "Marcus Reed", "Tyler Brooks", "Jenna Collins", "Joe Martin",
+        "Ben Keller", "Andy Lopez", "Paul Davis", "Lisa Nguyen",
+        "Maria Garcia", "Sarah Johnson"]
+    game2_names = [
+        "Marcus Reed", "Jenna Collins", "David Ortiz", "Tom Harris",
+        "Andy Lopez", "Paul Davis", "Greg Foster", "Karen Brown",
+        "Maria Garcia", "Amy Carter"]
+    for person_name in game1_names:
+        _seed_demo_assignment(conn, sports_id, game1,
+                              sports_people[person_name])
+    for person_name in game2_names:
+        _seed_demo_assignment(conn, sports_id, game2,
+                              sports_people[person_name])
+    _seed_demo_assignment(
+        conn, sports_id, game3, sports_people["David Ortiz"],
+        role="Referee", indy=1)
+
+    church_id, _teams, church_people = _seed_demo_org(
+        conn, email="church@aobeserve.com", name="Demo Church",
+        contact_name="Demo Pastor", org_type="church",
+        timezone_name="America/New_York",
+        people_by_team=_DEMO_PEOPLE_CHURCH)
+    service = _seed_demo_service(
+        conn, church_id, service_date="2026-12-20",
+        label="Sunday Morning Service", start_time="09:00")
+    for person_name, person_id in church_people.items():
+        if person_name == "Mark Hendricks":
+            continue
+        _seed_demo_assignment(conn, church_id, service, person_id)
+    _seed_demo_assignment(
+        conn, church_id, service, church_people["Mark Hendricks"],
+        role="Guest Speaker", indy=1)
+    conn.execute(
+        "INSERT OR IGNORE INTO blockouts"
+        " (church_id, person_id, block_date) VALUES (?,?,?)",
+        (church_id, church_people["Pastor Daniel Reed"], "2026-12-20"))
+
+
 def init_db():
     conn = connect_db()
     try:
@@ -406,6 +600,7 @@ def init_db():
                 if name not in have:
                     conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        seed_demo_accounts(conn)
         conn.commit()
     finally:
         conn.close()

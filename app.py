@@ -1981,6 +1981,11 @@ LANDING = """
   No per-piece fees. No contract. Cancel anytime.</p>
   <p><strong>Your first month is free.</strong> Try it with one team.
   No card needed to start.</p>
+  <p><strong>Subscribe by midnight, December 31, 2026</strong> and you also
+  get <strong>one free month of The Truth Bible study app</strong> on us.
+  Card on file to start it — the free month never auto-renews and never
+  charges. When it ends, it just stops. Want to keep it? Email us and it
+  is $7.77 a month. No email, no charge, nothing to cancel.</p>
   <p class="small"><strong>Why $37.77?</strong> The Lamb in Revelation 5:6
   has seven horns and seven eyes, "which are the seven Spirits of God."
   The sevens are a reminder of whose work this is.</p>

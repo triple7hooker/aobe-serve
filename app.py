@@ -51,17 +51,24 @@ Env vars:
                          "would send", never crash.
 """
 import csv
+import hashlib
 import io
+import json
 import os
 import secrets
 import sqlite3
 import sys
+import threading
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from flask import (Flask, abort, flash, g, redirect, render_template_string,
+from flask import (Flask, abort, flash, g, jsonify, make_response, redirect,
+                   render_template_string,
                    request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -284,6 +291,13 @@ SCHEMA = [
     )""",
     """CREATE INDEX IF NOT EXISTS reminder_log_assignment
         ON reminder_log (assignment_id, status)""",
+    # AOBE Alert billboard (Dec 17, 2026): the owner's headline
+    # message plus the alert layer's durable stamps and snapshot
+    # — the same settings store shape AOBE Stats uses.
+    """CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL DEFAULT ''
+    )""",
 ]
 
 # Columns added after the first ship; init_db adds any that are
@@ -601,6 +615,7 @@ def init_db():
                     conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         seed_demo_accounts(conn)
+        _seed_billboard_default(conn)
         conn.commit()
     finally:
         conn.close()
@@ -737,6 +752,55 @@ footer { margin-top: 40px; border-top: 3px solid #ffc933; padding-top: 18px;
 .sponsor .spon-label { font-size: 13px; font-weight: bold;
   letter-spacing: 2px; color: #ffd94d; margin: 0 0 6px; }
 .sponsor img { max-width: 190px; width: 60%; height: auto; }
+/* Billboard (owner direction, Dec 16 2026): the owner's headline
+   banner, set from /admin/billboard — bright gold, electric-blue
+   headline type, on every page while a message is set. The cycle
+   is paced by the small script in HEADER — NO SPEED READING: a
+   short flash burst to grab the eye, then the message runs
+   (sitting still if it fits; scrolling left at a slow walking
+   pace only if it is wider than the bar), then a long still hold
+   (10s base plus ~1s per 2-3 words) before the next burst. The
+   bar's box never changes size, so nothing on the page shifts. */
+.billboard { background: linear-gradient(180deg,#ffe066 0%,#ffc933 55%,#f5a300 100%);
+  color:#0070f0; font-weight:900;
+  font-size: clamp(20px, 4.6vw, 32px); line-height:1.22;
+  letter-spacing:.01em; overflow:hidden;
+  border-bottom: 3px solid #b97e00;
+  display:flex; align-items:stretch; padding:0; }
+/* AOBE Alert logo bookends (owner rule, Dec 16 2026 — on every
+   board, not negotiable): the logo caps the BEGINNING and the END
+   of the banner at its full height; the message lives fenced in
+   the middle block and can never run under a cap. The caps are
+   solid black (the logo's own ground), shrink proportionally on
+   narrow screens, and never disappear. */
+.billboard .bb-logo { background:#000; object-fit:contain;
+  align-self:stretch; flex:0 1 auto;
+  width: clamp(72px, 19vw, 190px); min-width:56px; }
+.billboard .bb-mid { flex:1 1 auto; min-width:0; overflow:hidden;
+  text-align:center; padding: 14px 10px; }
+.billboard .bb-in { display:inline-block; white-space:nowrap;
+  will-change: transform; }
+.billboard.bb-run .bb-in {
+  transform: translateX(calc(-1 * var(--bbshift, 0px)));
+  transition: transform var(--bbdur, 6s) linear; }
+.billboard.bb-flash { animation: bbflash 2.9s linear 1; }
+/* Alert layer: an active AMBER / weather alert (or the alert
+   test) takes the same gold board over with a red lead badge and
+   a slightly quicker flash — same brand, unmistakably urgent. */
+.billboard .bb-lead { background:#b00020; color:#ffffff;
+  border-radius:6px; padding:1px 10px; margin-right:4px;
+  white-space:nowrap; }
+.billboard .bb-details { color:#0057c2; white-space:nowrap; }
+.billboard.bb-amber, .billboard.bb-weather, .billboard.bb-test {
+  border-bottom: 4px solid #b00020; }
+.billboard.bb-amber.bb-flash, .billboard.bb-weather.bb-flash,
+.billboard.bb-test.bb-flash { animation-duration: 2.2s; }
+@keyframes bbflash {
+  0% { opacity:1; } 12% { opacity:.1; } 24% { opacity:1; }
+  36% { opacity:.1; } 48% { opacity:1; } 60% { opacity:.1; }
+  72% { opacity:1; } 84% { opacity:.1; } 96%, 100% { opacity:1; } }
+@media (prefers-reduced-motion: reduce) {
+  .billboard, .billboard .bb-in { animation: none; transition: none; } }
 """
 
 PAGE = """<!DOCTYPE html>
@@ -744,6 +808,30 @@ PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ title }} — AOBE Serve</title><style>{{ css }}</style></head>
 <body><div class="wrap">
+{% if billboard %}
+<div class="billboard{% if billboard_kind %} bb-{{ billboard_kind }}{% endif %}">{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="AOBE Alert" onerror="this.remove()">{% endif %}<span class="bb-mid"><span class="bb-in">{% if billboard_lead %}<span class="bb-lead">{{ billboard_lead }}</span> {% endif %}{{ billboard }}{% if billboard_url %} <a class="bb-details" href="{{ billboard_url }}" target="_blank" rel="noopener">Details</a>{% endif %}</span></span>{% if billboard_logo %}<img class="bb-logo" src="/aobe-alert-logo.webp" alt="" aria-hidden="true" onerror="this.remove()">{% endif %}</div>
+<script>
+(function(){var b=document.querySelector('.billboard');if(!b)return;
+var i=b.querySelector('.bb-in');if(!i)return;
+var m=b.querySelector('.bb-mid');
+if(window.matchMedia&&
+matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+var words=(i.textContent||'').trim().split(/\\s+/).filter(Boolean).length;
+var hold=10000+Math.round(words/2.5)*1000;
+var over=i.offsetWidth-((m?m.clientWidth:b.clientWidth)-20);
+var shift=0,dur=0;
+if(over>0){shift=over+10;dur=Math.max(4000,Math.round(shift/35)*1000);
+(m||b).style.textAlign='left';
+b.style.setProperty('--bbshift',shift+'px');
+b.style.setProperty('--bbdur',(dur/1000)+'s');}
+function flash(){b.classList.remove('bb-run');void b.offsetWidth;
+b.classList.add('bb-flash');setTimeout(run,2900);}
+function run(){b.classList.remove('bb-flash');
+if(shift>0){void b.offsetWidth;b.classList.add('bb-run');}
+setTimeout(flash,dur+hold);}
+flash();})();
+</script>
+{% endif %}
 {% with messages = get_flashed_messages() %}
   {% for m in messages %}<div class="flash">{{ m }}</div>{% endfor %}
 {% endwith %}
@@ -781,6 +869,969 @@ def footer_for(row):
     """Footer for signed-in and volunteer pages: churches get the
     original footer; sports orgs get the game-day tagline."""
     return FOOTER_SPORTS if org_type_of(row) == "sports" else FOOTER
+
+
+# ---------------------------------------------------------------------------
+# AOBE Alert billboard + community alert layer (ported from AOBE
+# Stats, Dec 17, 2026 — the same sign Randy runs on aobestats.com,
+# now on AOBE Serve too).
+#
+# The sign has two halves. The owner's headline (below) runs day
+# to day; the emergency layer is NOT changeable or customizable:
+# when a verified AMBER alert or severe weather warning is active
+# for Colorado it takes the sign over with the official headline
+# word for word, and when it ends the owner's message comes back
+# on its own. The admin key is the same one AOBE Stats uses,
+# stored only as a SHA-256 digest.
+# ---------------------------------------------------------------------------
+
+DENVER = ZoneInfo("America/Denver")
+ADMIN_KEY_DIGEST = hashlib.sha256(b"Payne777").hexdigest()
+
+
+def _admin_ok(key):
+    return bool(key) and hashlib.sha256(
+        key.encode()).hexdigest() == ADMIN_KEY_DIGEST
+
+
+# ---------------------------------------------------------------------------
+# Billboard — the owner's headline banner (Dec 16, 2026).
+#
+# Randy asked for "a place to send live messages from us like a
+# billboard": one headline in front of every visitor — a thank-you,
+# a game-night headline ("Thursday Night Football: full numbers
+# live"), or a service apology when something is down. The message
+# lives in the durable store (the settings table — Turso in
+# production, the same home as the org accounts), so it
+# survives restarts and redeploys. It renders at the top of PAGE on every
+# page, bright gold with electric-blue headline type, only while a
+# message is set, and runs the flash / run / sit-still attention
+# cycle defined in CSS. Set or cleared from /admin/billboard
+# behind the admin key (the same key AOBE Stats uses). Reads go through a
+# short in-process cache so page loads never wait on the store;
+# setting or clearing refreshes the cache on the spot.
+# ---------------------------------------------------------------------------
+
+_BILLBOARD_KEY = "billboard_message"
+_BILLBOARD_TTL = 20.0
+_billboard_cache = {"value": "", "at": 0.0}
+
+# AOBE Alert logo bookends (owner rule, Dec 16 2026 — NOT
+# negotiable): Randy's AOBE Alert logo sits at the BEGINNING and
+# the END of the billboard, full height of the banner, on every
+# page and in every state (owner message, alert, test). The file
+# ships at the repo root next to app.py and is served by the
+# /aobe-alert-logo.webp route below. If the asset is ever missing
+# the banner simply renders without the caps — the billboard must
+# never break or take a page down with it.
+_BILLBOARD_LOGO_FILE = "aobe-alert-logo.webp"
+_billboard_logo_cache = {"ok": False, "at": 0.0}
+
+
+def _billboard_logo_ok():
+    now = time.time()
+    if now - _billboard_logo_cache["at"] < _BILLBOARD_TTL:
+        return _billboard_logo_cache["ok"]
+    try:
+        ok = os.path.isfile(os.path.join(
+            app.root_path, _BILLBOARD_LOGO_FILE))
+    except Exception:
+        ok = False
+    _billboard_logo_cache.update(ok=ok, at=now)
+    return ok
+
+
+def _billboard_get(force=False):
+    now = time.time()
+    if not force and now - _billboard_cache["at"] < _BILLBOARD_TTL:
+        return _billboard_cache["value"]
+    value = _billboard_cache["value"]
+    try:
+        conn = connect_db()
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (_BILLBOARD_KEY,)).fetchone()
+        conn.close()
+        value = (row["value"] or "") if row else ""
+    except Exception:
+        pass
+    _billboard_cache.update(value=value, at=now)
+    return value
+
+
+def _billboard_set(message):
+    message = (message or "").strip()[:300]
+    conn = connect_db()
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_BILLBOARD_KEY, message))
+    conn.commit()
+    conn.close()
+    _billboard_cache.update(value=message, at=time.time())
+
+
+def _bb_setting_set(key, value):
+    conn = connect_db()
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value))
+    conn.commit()
+    conn.close()
+
+
+def _bb_setting_get(key):
+    try:
+        conn = connect_db()
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (key,)).fetchone()
+        conn.close()
+        return (row["value"] or "") if row else ""
+    except Exception:
+        return ""
+
+
+@app.route("/admin/billboard", methods=["GET", "POST"])
+def admin_billboard():
+    key = request.args.get("key", "")
+    if not _admin_ok(key):
+        abort(403)
+    if request.method == "POST":
+        action = request.form.get("action")
+        if action == "clear":
+            _billboard_set("")
+        elif action == "test_start":
+            _alert_test_start()
+        elif action == "test_stop":
+            _alert_test_stop()
+        else:
+            _billboard_set(request.form.get("message", ""))
+        return redirect(url_for("admin_billboard", key=key))
+    state = _alert_admin_state()
+    if state.get("poller_stale") and _alert_poller_wanted():
+        # The watch itself is down: kick the poller from here.
+        # This only starts the background poll thread — this
+        # page never fetches a feed itself.
+        _alerts_maybe_poll()
+    return page("Billboard \u2014 admin", render_template_string(
+        ADMIN_BILLBOARD_BODY, current=_billboard_get(force=True),
+        key=key, alerts=state, effective=_billboard_current()))
+
+
+# ---------------------------------------------------------------------------
+# Billboard alert layer (Dec 16, 2026) — phase 2 of the billboard.
+#
+# Randy's order: "I want AMBER alerts built in and I want weather
+# alerts built in" — the billboard doubles as a community alert
+# board, something no other stats site has. When a qualifying
+# alert is active it OVERRIDES the owner's message (AMBER outranks
+# weather); when the alert expires or leaves the feed, the owner's
+# message comes back on its own. Alert headlines are shown
+# VERBATIM from the official feed — never edited, never
+# paraphrased — with a Details link to the official record.
+#
+# Sources (both verified live on Dec 16, 2026):
+# * Weather: the National Weather Service API,
+#   https://api.weather.gov/alerts/active?area=CO — free, no key.
+#   Qualifying = status Actual, severity Severe or Extreme, and
+#   the event is a Warning (Tornado, Flash Flood, Severe
+#   Thunderstorm, Winter Storm, Blizzard, Flood, Extreme Wind…).
+# * AMBER: FEMA IPAWS. NCMEC (missingkids.org) publishes no live
+#   AMBER-alert feed — its RSS is missing-child cases ("These are
+#   not AMBER Alerts") and its poster search is a case database,
+#   not an alert stream — and the IPAWS /recent/ endpoints answer
+#   200 with an empty alert list. What works in production is the
+#   IPAWS EAS Atom feed, https://apps.fema.gov/IPAWSOPEN_EAS_
+#   SERVICE/rest/feed : it lists current EAS activations with
+#   their SAME event code and state FIPS. AMBER activations go
+#   out over EAS with event code CAE; a Colorado entry (state
+#   FIPS 08) links to the full CAP message, whose headline we
+#   show verbatim. Details link = that official CAP record.
+#
+# Polling rides Serve's alert poller thread (a gated step,
+# ~every 5 minutes, off the request path) and results are cached
+# in process — page requests NEVER touch these feeds.
+#
+# Test mode: /admin/billboard can put the board into alert mode
+# with the fixed TEST text for 20 minutes (auto-clear, or clear
+# early from the same page). A monthly test can be driven by
+# an external cron hitting the same trigger; every test run is
+# logged (stdout + a settings row the admin page shows).
+# ---------------------------------------------------------------------------
+
+_ALERT_POLL_S = 300.0
+# Fail-proofing (Dec 16, 2026, Randy's standard: "the whole site
+# can go down but the safeguards in this WILL NOT FAIL"):
+# * the FIRST poll after a boot comes ~30s in, not one cadence —
+#   a restart must not leave a 5-minute blind window. The poll
+#   runs on its own thread, off the request path, so this does
+#   not touch the render path's no-sync-fetch rule.
+_ALERT_FIRST_POLL_S = 30.0
+# * every feed fetch gets one immediate retry — a single
+#   transient blip must not cost a whole cadence.
+_ALERT_RETRY_PAUSE_S = 2.0
+# * the watch watches itself: no completed poll in 15 minutes
+#   (three missed cadences) is STALE and says so, loudly, on the
+#   admin page — never silently.
+_ALERT_STALE_S = 900.0
+_ALERT_UA = "AOBEServe/1.0 (aobeserve.com billboard alerts)"
+_NWS_ALERTS_URL = "https://api.weather.gov/alerts/active?area=CO"
+_IPAWS_FEED_URL = ("https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE"
+                   "/rest/feed")
+_ALERT_TEST_TEXT = (
+    "THIS IS A TEST \u2014 This is a test of the AOBE Serve "
+    "community alert billboard. If this were a real emergency, "
+    "official information would appear here. This is only a test.")
+_ALERT_TEST_SECONDS = 20 * 60
+_TEST_UNTIL_KEY = "billboard_test_until"
+_TEST_LOG_KEY = "billboard_test_log"
+_ALERT_LAST_OK_KEY = "billboard_alert_last_ok"
+_ALERT_LAST_POLL_KEY = "billboard_alert_last_poll"
+_ALERT_SNAPSHOT_KEY = "billboard_alert_snapshot"
+# A persisted alert snapshot is adopted after a restart only
+# while it is fresh — at most two cadences old. Older than that
+# it is history, not a live alert, and the board waits for the
+# first post-boot poll instead.
+_ALERT_SNAPSHOT_MAX_AGE_S = 2 * _ALERT_POLL_S
+
+_alert_lock = threading.Lock()
+_alert_state = {"amber": None, "weather": None, "amber_count": 0,
+                "weather_count": 0, "last_poll": 0.0, "last_ok": 0.0,
+                "last_errors": ""}
+# Boot grace, shortened (Dec 16 hardening): the first poll comes
+# _ALERT_FIRST_POLL_S after startup — long enough to stay clear
+# of the boot burst, short enough that a restart's blind window
+# is ~30 seconds, not a full cadence. The poll runs on its own
+# thread, off the request path. The cadence gate is its own
+# clock: _alert_state["last_poll"] is a display stamp that only
+# a real, completed poll may set — a freshly booted process
+# honestly shows "never" for Last check until its first poll
+# lands, instead of dressing the boot time up as a check.
+_alert_last_gate = time.time() - (_ALERT_POLL_S
+                                  - _ALERT_FIRST_POLL_S)
+_alert_poll_lock = threading.Lock()
+_alert_polling = False
+_alert_rehydrated = False
+_ALERT_BOOTED_AT = time.time()
+_test_cache = {"until": 0.0, "at": 0.0}
+
+
+def _alert_fetch(url, timeout=12):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": _ALERT_UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _alert_fetch_retry(url, fetch):
+    """Fetch with one immediate retry. A single transient blip
+    (connection reset, a 503) must not fail a whole leg for a
+    full 5-minute cadence — the second attempt lands seconds
+    later, still inside the same poll."""
+    try:
+        return fetch(url)
+    except Exception:
+        if _ALERT_RETRY_PAUSE_S:
+            time.sleep(_ALERT_RETRY_PAUSE_S)
+        return fetch(url)
+
+
+def _alert_parse_ts(value):
+    """ISO-8601 string -> epoch seconds, or None."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _alert_expired(alert, now):
+    exp = (alert or {}).get("expires")
+    return bool(exp and exp <= now)
+
+
+# --- Weather (National Weather Service) ------------------------------------
+
+def _alerts_from_nws(payload):
+    """Qualifying Colorado warnings from an api.weather.gov
+    /alerts/active payload, best first (Extreme before Severe,
+    then most recently sent). Headlines pass through verbatim."""
+    out = []
+    for feat in (payload or {}).get("features") or []:
+        p = feat.get("properties") or {}
+        if (p.get("status") or "").lower() != "actual":
+            continue
+        if p.get("severity") not in ("Severe", "Extreme"):
+            continue
+        event = p.get("event") or ""
+        if not event.endswith("Warning"):
+            continue
+        headline = p.get("headline") or ""
+        if not headline:
+            continue
+        out.append({
+            "headline": headline,
+            "url": p.get("@id") or feat.get("id") or "",
+            "expires": _alert_parse_ts(p.get("expires")
+                                       or p.get("ends")),
+            "event": event,
+            "severity": p.get("severity"),
+            "sent": _alert_parse_ts(p.get("sent")) or 0.0})
+    out.sort(key=lambda a: (0 if a["severity"] == "Extreme" else 1,
+                            -a["sent"]))
+    return out
+
+
+# --- AMBER (FEMA IPAWS EAS feed -> CAP message) -----------------------------
+
+_ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
+
+
+def _ipaws_entries(xml_text):
+    """Entries of the IPAWS EAS Atom feed: event code, state FIPS
+    list, and the link to the full CAP message."""
+    root = ET.fromstring(xml_text)
+    entries = []
+    for e in root.findall("a:entry", _ATOM_NS):
+        link_el = e.find("a:link", _ATOM_NS)
+        states = [c.get("term") for c in e.findall("a:category",
+                                                   _ATOM_NS)
+                  if c.get("label") == "statefips"]
+        entries.append({
+            "event": (e.findtext("a:title", default="",
+                                 namespaces=_ATOM_NS) or "").strip(),
+            "link": link_el.get("href") if link_el is not None else "",
+            "states": states})
+    return entries
+
+
+def _cap_text(root, name):
+    for el in root.iter():
+        if el.tag.rsplit("}", 1)[-1] == name:
+            return (el.text or "").strip()
+    return ""
+
+
+def _alert_from_cap(xml_text):
+    """One CAP message -> an AMBER alert dict, or None when the
+    message is not a live child-abduction alert (wrong status,
+    a cancel, no CAE event code, no Colorado geocode, or no
+    headline to show verbatim)."""
+    root = ET.fromstring(xml_text)
+    if _cap_text(root, "status") != "Actual":
+        return None
+    if _cap_text(root, "msgType") not in ("Alert", "Update"):
+        return None
+    info = None
+    for el in root.iter():
+        if el.tag.rsplit("}", 1)[-1] == "info":
+            info = el
+            break
+    if info is None:
+        return None
+
+    def info_text(name):
+        for el in info.iter():
+            if el.tag.rsplit("}", 1)[-1] == name:
+                return (el.text or "").strip()
+        return ""
+
+    codes, geos = [], []
+    for el in info.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "eventCode":
+            vn = vv = ""
+            for child in el:
+                ctag = child.tag.rsplit("}", 1)[-1]
+                if ctag == "valueName":
+                    vn = (child.text or "").strip()
+                elif ctag == "value":
+                    vv = (child.text or "").strip()
+            if vn == "SAME":
+                codes.append(vv)
+        elif tag == "geocode":
+            vn = vv = ""
+            for child in el:
+                ctag = child.tag.rsplit("}", 1)[-1]
+                if ctag == "valueName":
+                    vn = (child.text or "").strip()
+                elif ctag == "value":
+                    vv = (child.text or "").strip()
+            if vn == "SAME":
+                geos.append(vv)
+    if "CAE" not in codes:
+        return None
+    if not any(g.startswith("008") for g in geos):
+        return None
+    headline = info_text("headline")
+    if not headline:
+        return None
+    return {"headline": headline,
+            "url": "",
+            "expires": _alert_parse_ts(info_text("expires")),
+            "event": info_text("event") or "Child Abduction Emergency",
+            "severity": info_text("severity") or "",
+            "sent": _alert_parse_ts(_cap_text(root, "sent")) or 0.0,
+            "identifier": _cap_text(root, "identifier")}
+
+
+# --- Polling -----------------------------------------------------------------
+
+def _alert_last_ok_persisted():
+    """The durable record of the last full-success poll, kept in
+    the settings store next to the billboard message itself. The
+    in-memory stamp resets on every restart; without this, the
+    admin page claims a full success has "never" happened after
+    every deploy until the first post-boot poll lands."""
+    try:
+        return float(_bb_setting_get(_ALERT_LAST_OK_KEY) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _alert_last_poll_persisted():
+    """The durable record of the last COMPLETED poll (clean or
+    not — a poll that ran proves the watch is alive). Kept next
+    to the last-ok stamp so poller staleness can be judged
+    across restarts, not just inside one process."""
+    try:
+        return float(_bb_setting_get(_ALERT_LAST_POLL_KEY) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _alert_poller_stale(now=None):
+    """(stale, minutes) — is the alert watch itself down? The
+    watch is stale when no poll has completed in _ALERT_STALE_S
+    (three missed cadences). Measured from the later of the
+    last completed poll (memory or the durable record) and
+    this process's boot: a just-booted process is "starting",
+    not stale — its first poll lands ~30s in."""
+    now = now or time.time()
+    with _alert_lock:
+        last = _alert_state.get("last_poll") or 0.0
+    last = max(last, _alert_last_poll_persisted())
+    ref = max(last, _ALERT_BOOTED_AT)
+    return (now - ref) > _ALERT_STALE_S, int((now - ref) // 60)
+
+
+def _alert_maybe_rehydrate():
+    """Adopt the last persisted alert snapshot, once per
+    process, before the first post-boot poll lands — so a
+    restart in the middle of a live alert does not blank the
+    board back to the owner's message while the first poll is
+    still ~30s out. Only the alerts are adopted, never the
+    stamps (Last check stays honestly "never" until a real
+    poll completes), and only while the snapshot is fresh
+    (<= _ALERT_SNAPSHOT_MAX_AGE_S old): older than that it is
+    history, not a live alert. The first real poll then
+    confirms or clears what was adopted. Best-effort: any
+    failure leaves the in-memory state exactly as it was."""
+    global _alert_rehydrated
+    if _alert_rehydrated:
+        return
+    _alert_rehydrated = True
+    try:
+        with _alert_lock:
+            if _alert_state.get("last_poll"):
+                return
+        raw = _bb_setting_get(_ALERT_SNAPSHOT_KEY)
+        if not raw:
+            return
+        snap = json.loads(raw)
+        if (time.time() - float(snap.get("at") or 0.0)
+                > _ALERT_SNAPSHOT_MAX_AGE_S):
+            return
+        with _alert_lock:
+            if _alert_state.get("last_poll"):
+                return
+            _alert_state.update(
+                amber=snap.get("amber"),
+                weather=snap.get("weather"),
+                amber_count=snap.get("amber_count") or 0,
+                weather_count=snap.get("weather_count") or 0)
+    except Exception:
+        pass
+
+
+def _alerts_poll(fetch=None):
+    """One poll of both feeds -> refresh the cached alert state.
+    The legs are isolated and best-effort: one feed failing
+    never blocks the other's alerts, a failed leg keeps its
+    last verified state (alert AND count), and every failure is
+    noted for the admin page. Every fetch gets one retry inside
+    the cycle. A completed poll — clean or not — stamps
+    last_poll in memory AND in the durable store, and persists
+    an alert snapshot, so the watch's liveness and its current
+    alerts both survive a restart."""
+    fetch = fetch or _alert_fetch
+    now = time.time()
+    errors = []
+    with _alert_lock:
+        prior = dict(_alert_state)
+    weather = prior.get("weather")
+    weather_count = prior.get("weather_count") or 0
+    amber = prior.get("amber")
+    amber_count = prior.get("amber_count") or 0
+    try:
+        payload = json.loads(_alert_fetch_retry(_NWS_ALERTS_URL,
+                                                fetch))
+        live = [a for a in _alerts_from_nws(payload)
+                if not _alert_expired(a, now)]
+        weather_count = len(live)
+        weather = live[0] if live else None
+    except Exception as exc:
+        errors.append(f"weather: {exc}")
+    try:
+        entries = _ipaws_entries(
+            _alert_fetch_retry(_IPAWS_FEED_URL, fetch))
+        cands = [e for e in entries
+                 if e["event"] == "CAE" and "08" in e["states"]
+                 and e["link"]]
+        amber_found = None
+        verdicts = 0
+        for e in cands[:3]:
+            try:
+                cap = _alert_from_cap(
+                    _alert_fetch_retry(e["link"], fetch))
+                verdicts += 1
+            except Exception:
+                # Unreadable (fetch failed twice, or the CAP
+                # would not parse): NO verdict from this entry.
+                cap = None
+            if cap and not _alert_expired(cap, now):
+                cap["url"] = e["link"]
+                amber_found = cap
+                break
+        if amber_found is not None:
+            amber, amber_count = amber_found, 1
+        elif cands and verdicts < len(cands[:3]):
+            # The feed still lists a Colorado AMBER activation
+            # but at least one listed CAP could not be read at
+            # all, and none verified. NEVER display anything
+            # unverified — and never drop a verified alert over
+            # a network blip either: keep the last verified
+            # alert while its CAP link is still listed (the
+            # next poll retries the fetch), and say so on the
+            # admin page via the error line.
+            errors.append(
+                "amber: a listed CAP could not be fetched; "
+                "keeping the last verified alert, retrying "
+                "next check")
+            if (amber and amber.get("url")
+                    in [e["link"] for e in cands]
+                    and not _alert_expired(amber, now)):
+                amber_count = 1
+            else:
+                amber, amber_count = None, 0
+        else:
+            # The feed was read and every listed CAP gave a
+            # verdict — none is a live Colorado AMBER alert.
+            # Authoritative clear.
+            amber, amber_count = None, 0
+    except Exception as exc:
+        errors.append(f"amber: {exc}")
+    with _alert_lock:
+        _alert_state.update(
+            amber=amber, weather=weather, amber_count=amber_count,
+            weather_count=weather_count, last_poll=now,
+            last_errors="; ".join(errors))
+        if not errors:
+            _alert_state["last_ok"] = now
+    # Durable stamps + snapshot (best-effort; a store failure
+    # must never fail the poll itself).
+    try:
+        _bb_setting_set(_ALERT_LAST_POLL_KEY, repr(now))
+    except Exception:
+        pass
+    if not errors:
+        try:
+            _bb_setting_set(_ALERT_LAST_OK_KEY, repr(now))
+        except Exception:
+            pass
+    try:
+        _bb_setting_set(_ALERT_SNAPSHOT_KEY, json.dumps({
+            "amber": amber, "weather": weather,
+            "amber_count": amber_count,
+            "weather_count": weather_count, "at": now}))
+    except Exception:
+        pass
+    return dict(_alert_state)
+
+
+def _alerts_maybe_poll():
+    """Poller step: start a background poll when one is due
+    (~every 5 minutes). Never blocks the caller."""
+    global _alert_polling, _alert_last_gate
+    now = time.time()
+    if now - _alert_last_gate < _ALERT_POLL_S:
+        return
+    _alert_last_gate = now
+    with _alert_poll_lock:
+        if _alert_polling:
+            return
+        _alert_polling = True
+
+    def _run():
+        global _alert_polling
+        try:
+            _alerts_poll()
+        except Exception:
+            pass
+        finally:
+            with _alert_poll_lock:
+                _alert_polling = False
+
+    try:
+        threading.Thread(target=_run, daemon=True,
+                         name="aobe-alerts").start()
+    except Exception:
+        # A thread that never started must not wedge the
+        # polling flag — that would stop every future poll,
+        # silently, forever.
+        with _alert_poll_lock:
+            _alert_polling = False
+
+
+# --- Test mode ---------------------------------------------------------------
+
+def _alert_test_until(force=False):
+    now = time.time()
+    if not force and now - _test_cache["at"] < 5.0:
+        return _test_cache["until"]
+    until = 0.0
+    try:
+        until = float(_bb_setting_get(_TEST_UNTIL_KEY) or 0.0)
+    except (TypeError, ValueError):
+        until = 0.0
+    _test_cache.update(until=until, at=now)
+    return until
+
+
+def _alert_test_active(now=None):
+    return _alert_test_until() > (now or time.time())
+
+
+def _alert_test_start():
+    until = time.time() + _ALERT_TEST_SECONDS
+    _bb_setting_set(_TEST_UNTIL_KEY, repr(until))
+    stamp = datetime.now(DENVER).strftime("%b %d, %Y · %I:%M %p %Z")
+    _bb_setting_set(_TEST_LOG_KEY, stamp)
+    _test_cache.update(until=until, at=time.time())
+    print(f"[billboard] ALERT TEST started {stamp} "
+          f"(auto-clears in {_ALERT_TEST_SECONDS // 60} min)",
+          flush=True)
+
+
+def _alert_test_stop():
+    _bb_setting_set(_TEST_UNTIL_KEY, "0")
+    _test_cache.update(until=0.0, at=time.time())
+    print("[billboard] ALERT TEST cleared from admin", flush=True)
+
+
+# --- What the billboard shows -------------------------------------------------
+
+def _billboard_current(now=None):
+    """(text, kind, lead, url) — the billboard's content right
+    now. Priority: test mode, then AMBER, then weather, then the
+    owner's message. Alert headlines are the feed's own words."""
+    now = now or time.time()
+    _alert_maybe_rehydrate()
+    if _alert_test_active(now):
+        return (_ALERT_TEST_TEXT, "test", "\u26a0 TEST", "")
+    with _alert_lock:
+        amber = _alert_state.get("amber")
+        weather = _alert_state.get("weather")
+    if amber and not _alert_expired(amber, now):
+        return (amber["headline"], "amber", "\u26a0 AMBER ALERT",
+                amber.get("url") or "")
+    if weather and not _alert_expired(weather, now):
+        return (weather["headline"], "weather",
+                "\u26a0 WEATHER ALERT", weather.get("url") or "")
+    return (_billboard_get(), "", "", "")
+
+
+@app.route("/billboard.json")
+def billboard_json():
+    """Public, read-only status of the sign (Dec 17, 2026): the
+    same state the HTML billboard is showing right now, as JSON,
+    so other AOBE sites (aobeinc.com first) can carry the same
+    sign. Built ONLY from _billboard_current() — the one source
+    of truth the pages render from — so the JSON can never drift
+    from the sign. The text is exactly what the sign shows,
+    badge wording included (the "Details" link is page furniture,
+    not sign text, and stays out). CORS is open: this is public
+    information, printed on every page of the site."""
+    text, kind, lead, _url = _billboard_current()
+    full = f"{lead} {text}" if lead else text
+    with _alert_lock:
+        last_poll = _alert_state.get("last_poll") or 0.0
+    if not last_poll:
+        last_poll = _alert_last_poll_persisted()
+    updated = (datetime.fromtimestamp(last_poll, timezone.utc)
+               .isoformat(timespec="seconds") if last_poll else "")
+    resp = make_response(jsonify({
+        "state": kind or "message",
+        "text": full,
+        "updated": updated}))
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
+def _alert_admin_state(now=None):
+    """Alert-layer state for /admin/billboard: last poll, what is
+    active, the test-mode status, and whether the poller itself
+    has gone stale (the watch watching itself)."""
+    now = now or time.time()
+    _alert_maybe_rehydrate()
+    stale, stale_minutes = _alert_poller_stale(now)
+    with _alert_lock:
+        snap = dict(_alert_state)
+    if not snap.get("last_ok"):
+        # This process has not seen a full success yet (fresh
+        # boot); fall back to the durable record before claiming
+        # "never" on the admin page.
+        snap["last_ok"] = _alert_last_ok_persisted()
+
+    def label(ts):
+        if not ts:
+            return "never"
+        return datetime.fromtimestamp(ts, DENVER).strftime(
+            "%b %d · %I:%M %p")
+
+    def brief(alert):
+        if not alert:
+            return None
+        return {"headline": alert["headline"],
+                "event": alert.get("event") or "",
+                "expires_label": label(alert.get("expires") or 0)}
+
+    test_until = _alert_test_until()
+    return {
+        "last_poll_label": label(snap.get("last_poll") or 0),
+        "last_ok_label": label(snap.get("last_ok") or 0),
+        "poller_stale": stale,
+        "stale_minutes": stale_minutes,
+        "errors": snap.get("last_errors") or "",
+        "amber": brief(snap.get("amber")),
+        "weather": brief(snap.get("weather")),
+        "amber_count": snap.get("amber_count") or 0,
+        "weather_count": snap.get("weather_count") or 0,
+        "test_active": test_until > now,
+        "test_until_label": label(test_until),
+        "test_last": _bb_setting_get(_TEST_LOG_KEY) or "never"}
+
+
+# --- Owner's default message -------------------------------------------------
+# Randy's standing greeting for his own sites (Dec 17, 2026):
+# seeded the first time the app boots against a database, so a
+# fresh AOBE Serve install opens with the sign already saying it.
+# INSERT OR IGNORE on the settings key: a message the owner
+# later sets — or a deliberate clear — from /admin/billboard is
+# never overwritten by a restart.
+_BILLBOARD_DEFAULT = "Merry Christmas and God Bless"
+
+
+def _seed_billboard_default(conn):
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+        (_BILLBOARD_KEY, _BILLBOARD_DEFAULT))
+
+
+# --- Admin page body -----------------------------------------------------------
+# The Stats admin page, re-dressed in Serve's own cards. Same
+# controls, same words that matter: set/clear the message, the
+# alert-layer state (last check, what is active, poller health),
+# and the alert test start/stop.
+ADMIN_BILLBOARD_BODY = """
+<div class="card">
+  <h2>Billboard — the headline on every page</h2>
+  <p>Whatever you type here shows at the top of <b>every page</b>
+  on the site — big, gold, headline-style — until you clear it.
+  Use it for a headline, a holiday greeting, or a service apology
+  when something is down. One or two short lines read best. It
+  flashes a few times to catch the eye, then stays up long enough
+  to read at an easy pace — no speed reading — on a loop.</p>
+  {% if current %}
+  <p><b>Now showing:</b> {{ current }}</p>
+  {% else %}
+  <p><b>The billboard is blank right now</b> — nothing is showing
+  on the site.</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
+    <p><textarea name="message" rows="3" maxlength="300"
+      style="width:100%; font-size:17px; padding:10px; box-sizing:border-box;">{{ current }}</textarea></p>
+    <p>
+      <button class="btn small" type="submit" name="action"
+        value="set">Set billboard</button>
+      <button class="btn small" type="submit" name="action"
+        value="clear">Clear billboard</button>
+    </p>
+  </form>
+  <p class="small">Changes go live right away and stay up through
+  restarts and redeploys until you clear them.</p>
+</div>
+
+<div class="card">
+  <h2>Community alert layer — AMBER + weather</h2>
+  <p>When a real alert is active for Colorado, it <b>takes the
+  billboard over</b> — AMBER alerts first, then severe weather
+  warnings — with the official headline word for word. When the
+  alert ends, your message above comes back on its own. Weather
+  comes from the National Weather Service; AMBER alerts come
+  from FEMA IPAWS (the EAS feed). Both are checked about every
+  5 minutes.</p>
+  {% if alerts.poller_stale %}
+  <div class="warn">&#9888; ALERT POLLER STALE — no completed
+  check in over {{ alerts.stale_minutes }} minutes. A live alert
+  might not reach the board. The watch re-arms itself as pages
+  load; if this warning is still here in 15 minutes, the server
+  needs a look.</div>
+  {% endif %}
+  <p>Last check: <b>{{ alerts.last_poll_label }}</b>
+  (last full success: {{ alerts.last_ok_label }})<br>
+  {% if alerts.amber %}
+  AMBER: <b>{{ alerts.amber.headline }}</b>
+  (until {{ alerts.amber.expires_label }})<br>
+  {% else %}AMBER: none active<br>{% endif %}
+  {% if alerts.weather %}
+  Weather: <b>{{ alerts.weather.headline }}</b>
+  ({{ alerts.weather_count }} qualifying warning(s),
+  until {{ alerts.weather.expires_label }})<br>
+  {% else %}Weather: no qualifying warning<br>{% endif %}
+  {% if alerts.errors %}Last check had trouble:
+  {{ alerts.errors }}<br>{% endif %}
+  {% if effective and effective[1] %}
+  On the board right now: <b>{{ effective[2] }}</b> —
+  {{ effective[0] }}
+  {% endif %}</p>
+  <h3>Alert test</h3>
+  <p>The test puts the board into alert mode with a clearly
+  marked TEST message for 20 minutes, then clears itself. Run
+  it about once a month so the board is proven, not just
+  promised. Last test run: <b>{{ alerts.test_last }}</b>.</p>
+  {% if alerts.test_active %}
+  <p><b>A test is running now</b> — it clears itself at
+  {{ alerts.test_until_label }}, or stop it early:</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('admin_billboard', key=key) }}">
+    <p>
+      <button class="btn small" type="submit" name="action"
+        value="test_start">Start alert test</button>
+      <button class="btn small" type="submit" name="action"
+        value="test_stop">Stop test</button>
+    </p>
+  </form>
+</div>
+"""
+
+
+# --- Alert poller --------------------------------------------------------------
+# Serve has no keeper thread, so the alert layer gets its own:
+# the same shape as the Stats keeper's alert step — a short tick
+# calling _alerts_maybe_poll (which keeps its own ~5-minute
+# gate), off the request path, re-armed by page loads if the
+# thread ever dies. It runs under the same switch as Serve's
+# other in-app thread (AOBE_SERVE_SCHEDULER=1, set in
+# production) or its own AOBE_SERVE_ALERTS=1: tests and tooling
+# import this module with neither set and never start it.
+
+_ALERT_POLLER_TICK_S = 20
+_alert_poller_started = False
+_alert_poller_thread = None
+_alert_poller_lock = threading.Lock()
+
+
+def _alert_poller_wanted():
+    return (os.environ.get("AOBE_SERVE_SCHEDULER", "").strip() == "1"
+            or os.environ.get("AOBE_SERVE_ALERTS", "").strip() == "1")
+
+
+def _alert_poller_loop():
+    while True:
+        try:
+            _alerts_maybe_poll()
+        except Exception:
+            pass
+        time.sleep(_ALERT_POLLER_TICK_S)
+
+
+def _start_alert_poller():
+    """Start the alert poller — and RE-ARM it if its thread has
+    died (the Stats keeper hardening, ported): the thread itself
+    is the truth, so the next page load after a poller death
+    revives it instead of trusting a once-set flag forever."""
+    global _alert_poller_started, _alert_poller_thread
+    with _alert_poller_lock:
+        if _alert_poller_thread is not None:
+            if _alert_poller_thread.is_alive():
+                return
+            _alert_poller_thread = None  # died — fall through, re-arm
+        elif _alert_poller_started:
+            return  # started once, unwanted here (tests/tooling)
+        _alert_poller_started = True
+    if not _alert_poller_wanted():
+        return
+    thread = threading.Thread(target=_alert_poller_loop, daemon=True,
+                              name="aobe-serve-alerts")
+    with _alert_poller_lock:
+        _alert_poller_thread = thread
+    thread.start()
+
+
+@app.before_request
+def _alert_poller_lazy_start():
+    # The first request starts the poller (the __main__ path is
+    # covered the same way); the call is a flag check after that.
+    _start_alert_poller()
+    return None
+
+
+# --- What every page renders ---------------------------------------------------
+# Serve renders every page through page()/PAGE, so the sign is
+# injected once, here, and PAGE carries the markup at the top of
+# every page — the same degrade-to-nothing rule as Stats: any
+# failure in the billboard/alert path means no banner, never a
+# broken page.
+
+@app.context_processor
+def inject_billboard():
+    try:
+        _bb_text, _bb_kind, _bb_lead, _bb_url = _billboard_current()
+    except Exception:
+        _bb_text, _bb_kind, _bb_lead, _bb_url = "", "", "", ""
+    return {"billboard": _bb_text,
+            "billboard_kind": _bb_kind,
+            "billboard_lead": _bb_lead,
+            "billboard_url": _bb_url,
+            "billboard_logo": _billboard_logo_ok()}
+
+
+@app.route("/aobe-alert-logo.webp")
+def aobe_alert_logo():
+    """The AOBE Alert logo that bookends the billboard (beginning
+    and end, full banner height — owner rule, Dec 16 2026). The
+    file ships at the repo root next to app.py; served here the
+    same way assetlinks.json is, with a long cache lifetime since
+    the mark does not change. A missing file is a plain 404 and
+    the billboard renders without the caps (see _billboard_logo_ok).
+    """
+    path = os.path.join(app.root_path, _BILLBOARD_LOGO_FILE)
+    try:
+        with open(path, "rb") as fh:
+            body = fh.read()
+    except OSError:
+        abort(404)
+    resp = make_response(body)
+    resp.headers["Content-Type"] = "image/webp"
+    resp.headers["Cache-Control"] = "public, max-age=604800"
+    return resp
 
 # ---------------------------------------------------------------- landing
 LANDING = """

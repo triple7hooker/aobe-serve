@@ -1061,11 +1061,11 @@ def admin_billboard():
 # logged (stdout + a settings row the admin page shows).
 # ---------------------------------------------------------------------------
 
-_ALERT_POLL_S = 300.0
+_ALERT_POLL_S = 60.0
 # Fail-proofing (Dec 16, 2026, Randy's standard: "the whole site
 # can go down but the safeguards in this WILL NOT FAIL"):
 # * the FIRST poll after a boot comes ~30s in, not one cadence —
-#   a restart must not leave a 5-minute blind window. The poll
+#   a restart must not leave a blind window. The poll
 #   runs on its own thread, off the request path, so this does
 #   not touch the render path's no-sync-fetch rule.
 _ALERT_FIRST_POLL_S = 30.0
@@ -1073,7 +1073,7 @@ _ALERT_FIRST_POLL_S = 30.0
 #   transient blip must not cost a whole cadence.
 _ALERT_RETRY_PAUSE_S = 2.0
 # * the watch watches itself: no completed poll in 15 minutes
-#   (three missed cadences) is STALE and says so, loudly, on the
+#   (fifteen missed cadences) is STALE and says so, loudly, on the
 #   admin page — never silently.
 _ALERT_STALE_S = 900.0
 _ALERT_UA = "AOBEServe/1.0 (aobeserve.com billboard alerts)"

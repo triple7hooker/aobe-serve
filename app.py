@@ -692,7 +692,7 @@ def game_context(svc):
 CSS = """
 * { box-sizing: border-box; }
 body { margin:0; font-family: Verdana, Geneva, Tahoma, sans-serif;
-  background:#2a0050; color:#ffffff; }
+  background:#2a0050; color:#ffffff; overflow-x:hidden; }
 .wrap { max-width: 860px; margin: 0 auto; padding: 20px 16px 48px; }
 a { color:#ffd94d; }
 h1 { font-size: clamp(40px, 8vw, 64px); margin: 10px 0 4px; color:#ffffff;
@@ -766,7 +766,11 @@ footer { margin-top: 40px; border-top: 3px solid #ffc933; padding-top: 18px;
   font-size: clamp(20px, 4.6vw, 32px); line-height:1.22;
   letter-spacing:.01em; overflow:hidden;
   border-bottom: 3px solid #b97e00;
-  display:flex; align-items:stretch; padding:0; }
+  display:flex; align-items:stretch; padding:0;
+  /* Full-bleed (owner direction, Dec 18 2026): the sign spans the
+     whole screen edge to edge like on AOBE Stats, breaking out of
+     the centered .wrap column on phone and desktop alike. */
+  width:100vw; margin-left:calc(50% - 50vw); margin-right:calc(50% - 50vw); }
 /* AOBE Alert logo bookends (owner rule, Dec 16 2026 — on every
    board, not negotiable): the logo caps the BEGINNING and the END
    of the banner at its full height; the message lives fenced in

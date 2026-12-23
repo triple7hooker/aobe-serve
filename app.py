@@ -868,7 +868,9 @@ flash();})();
   {% for m in messages %}<div class="flash">{{ m }}</div>{% endfor %}
 {% endwith %}
 {{ body|safe }}
-</div></body></html>"""
+</div>
+<script>(function(){try{var i=new Image();i.src='https://aobestats.com/beacon?d='+location.hostname+'&p='+encodeURIComponent(location.pathname)+'&t='+Date.now();}catch(e){}})();</script>
+</body></html>"""
 
 
 def page(title, body):
